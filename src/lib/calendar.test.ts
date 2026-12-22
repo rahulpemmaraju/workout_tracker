@@ -1,0 +1,127 @@
+import { describe, expect, it } from 'vitest'
+import { addDays, buildCalendar, isScheduled, nextPlanned, plannedOn, todayView, weekday, type DayEntry } from './calendar'
+import { newWorkout, parseSnapshot } from './sheetSchema'
+import { seedTabs } from './seed'
+import type { LoggedSession, Snapshot } from './types'
+
+const MON = '2026-12-21' // a Monday
+const base = parseSnapshot(seedTabs()) // Squat day mon (4-week wave), Upper wed, Pull fri
+
+const session = (date: string, workout: string, week = 1, cycle = 1): LoggedSession => ({
+  id: `${date}-${workout}`, date, workout, cycle, week, notes: '', sets: [],
+})
+const describeEntries = (m: Map<string, DayEntry[]>) =>
+  [...m.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .flatMap(([d, es]) =>
+      es.map((e) => {
+        const day = d.slice(5)
+        if (e.kind === 'logged') return `${day} done ${e.session.workout}`
+        if (e.kind === 'moved') return `${day} moved ${e.workout} -> ${e.to || 'skipped'}`
+        if (e.kind === 'missed') return `${day} missed ${e.occ.workout}`
+        return `${day} ${e.occ.moved ? 'moved-here ' : ''}${e.occ.workout} w${e.ref.week}c${e.ref.cycle}`
+      }),
+    )
+
+describe('dates', () => {
+  it('adds days across months and knows weekdays', () => {
+    expect(addDays('2026-12-30', 3)).toBe('2027-01-02')
+    expect(weekday(MON)).toBe(1)
+  })
+})
+
+describe('isScheduled', () => {
+  it('weekly on its days, from its start date', () => {
+    const w = newWorkout('X', { days: [1, 4], start: '2026-12-24' })
+    expect([MON, '2026-12-24', '2026-12-28'].map((d) => isScheduled(w, d))).toEqual([false, true, true])
+  })
+  it('every 2 weeks counts from the start week', () => {
+    const w = newWorkout('X', { days: [1], every: 2, start: '2026-12-20' })
+    expect([MON, '2026-12-28', '2027-01-04'].map((d) => isScheduled(w, d))).toEqual([true, false, true])
+  })
+  it('turned off = never', () => {
+    expect(isScheduled(newWorkout('X', { days: [1], active: false }), MON)).toBe(false)
+  })
+})
+
+describe('buildCalendar', () => {
+  it('each workout on its days, its wave counted from its current week', () => {
+    const cal = buildCalendar(base, MON, MON, addDays(MON, 13))
+    expect(describeEntries(cal)).toEqual([
+      '12-21 Squat day w1c1', '12-23 Upper w1c1', '12-25 Pull w1c1',
+      '12-28 Squat day w2c1', '12-30 Upper w1c1', '01-01 Pull w1c1',
+    ])
+  })
+
+  it('wraps a wave into the next cycle', () => {
+    const s: Snapshot = { ...base, workouts: base.workouts.map((w) => (w.name === 'Squat day' ? { ...w, week: 4 } : w)) }
+    const squat = describeEntries(buildCalendar(s, MON, MON, addDays(MON, 7))).filter((x) => x.includes('Squat'))
+    expect(squat).toEqual(['12-21 Squat day w4c1', '12-28 Squat day w1c2'])
+  })
+
+  it('a session ticks off the nearest occurrence, even a day late; missed ones stay missed', () => {
+    const s: Snapshot = { ...base, sessions: [session('2026-12-22', 'Squat day')] }
+    // Seen from Thursday: Monday's squat day was done Tuesday, Wednesday's Upper was missed.
+    expect(describeEntries(buildCalendar(s, '2026-12-24', MON, '2026-12-25'))).toEqual([
+      '12-22 done Squat day', '12-23 missed Upper', '12-25 Pull w1c1',
+    ])
+  })
+
+  it('a missed workout does not use up a wave week', () => {
+    // Squat day still at week 1 (never done): next Monday is week 1 again.
+    expect(describeEntries(buildCalendar(base, '2026-12-22', '2026-12-28', '2026-12-28'))).toEqual(['12-28 Squat day w1c1'])
+  })
+
+  it('moves one occurrence; skipping leaves its slot empty', () => {
+    const s: Snapshot = {
+      ...base,
+      pins: [
+        { workout: 'Upper', from: '2026-12-23', date: '2026-12-24', note: '' },
+        { workout: 'Pull', from: '2026-12-25', date: '', note: '' },
+      ],
+    }
+    expect(describeEntries(buildCalendar(s, MON, '2026-12-23', '2026-12-30'))).toEqual([
+      '12-23 moved Upper -> 2026-12-24',
+      '12-24 moved-here Upper w1c1',
+      '12-25 moved Pull -> skipped',
+      '12-28 Squat day w2c1',
+      '12-30 Upper w1c1',
+    ])
+  })
+})
+
+describe('plannedOn / nextPlanned', () => {
+  it('today, or the next one', () => {
+    expect(plannedOn(base, MON, MON).map((p) => p.occ.workout)).toEqual(['Squat day'])
+    expect(plannedOn(base, '2026-12-22', '2026-12-22')).toEqual([])
+    expect(nextPlanned(base, '2026-12-22')?.occ).toMatchObject({ workout: 'Upper', date: '2026-12-23' })
+  })
+  it('a workout done today is no longer planned', () => {
+    const s: Snapshot = { ...base, sessions: [session(MON, 'Squat day')] }
+    expect(plannedOn(s, MON, MON)).toEqual([])
+  })
+})
+
+describe('todayView', () => {
+  const TUE = addDays(MON, 1)
+  it('scheduled today and not done: the workout', () => {
+    expect(todayView(base, false, MON)).toEqual({ kind: 'workout' })
+  })
+  it('done today: what was done, and what is next', () => {
+    const s: Snapshot = { ...base, sessions: [session(MON, 'Squat day')] }
+    const v = todayView(s, false, MON)
+    expect(v.kind === 'overview' && [v.done.map((x) => x.workout), v.next?.occ.workout, v.next?.occ.date]).toEqual([['Squat day'], 'Upper', '2026-12-23'])
+  })
+  it('an unscheduled session logged today counts as done today', () => {
+    const s: Snapshot = { ...base, sessions: [session(TUE, 'Pull')] }
+    const v = todayView(s, false, TUE)
+    expect(v.kind === 'overview' && v.done.map((x) => x.workout)).toEqual(['Pull'])
+  })
+  it('rest day: nothing done, next one coming up', () => {
+    const v = todayView(base, false, TUE)
+    expect(v.kind === 'overview' && [v.done, v.next?.occ.workout]).toEqual([[], 'Upper'])
+  })
+  it('a workout in progress or picked by hand wins', () => {
+    expect(todayView({ ...base, sessions: [session(TUE, 'Pull')] }, true, TUE)).toEqual({ kind: 'workout' })
+  })
+})
