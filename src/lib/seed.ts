@@ -1,60 +1,50 @@
+// A new tracker spreadsheet: settings, a 5/3/1 wave, and three example workouts to replace with your own.
+// Squat day uses 5/3/1 with BBB (no BBB on the deload week); Upper and Pull use a top set that goes up when you hit its reps, plus
+// back-off sets you type in.
+
 import type { Cell } from './types'
-import { DEFAULT_SETTINGS, HEADERS, settingsToKv, type TabName } from './sheetSchema'
+import { HEADER_ROW, PROGRESSIONS_TAB, SETTINGS_TAB, type Book, type BookTab } from './layout'
+import { DEFAULT_SETTINGS, settingsToKv } from './sheetSchema'
 
-type Row = Record<string, Cell>
+const tab = (title: string, sheetId: number, values: Cell[][]): BookTab => ({ title, sheetId, values, rowCount: 200, colCount: 40 })
 
-// Example workouts showing both progressions; replace them with your own.
-// Squat day: 5/3/1 (TM-based waves, TM goes up after week 4). Upper / Pull: a top set at 100% of the
-// working weight (goes up when you hit its reps) plus back-off sets you enter by hand.
+const workout = (days: string, rows: Cell[][]): Cell[][] => [['Days', days], ['Every', '1 week'], [], HEADER_ROW, ...rows]
 
-const WAVES: { pct: number; reps: number; amrap?: boolean }[][] = [
-  [{ pct: 65, reps: 5 }, { pct: 75, reps: 5 }, { pct: 85, reps: 5, amrap: true }],
-  [{ pct: 70, reps: 3 }, { pct: 80, reps: 3 }, { pct: 90, reps: 3, amrap: true }],
-  [{ pct: 75, reps: 5 }, { pct: 85, reps: 3 }, { pct: 95, reps: 1, amrap: true }],
-  [{ pct: 40, reps: 5 }, { pct: 50, reps: 5 }, { pct: 60, reps: 5 }], // deload
-]
+export const SEED_HEADER_ROW = 3
 
-function squatDay(): Row[] {
-  const workout = 'Squat day'
-  const rows: Row[] = []
-  WAVES.forEach((wave, w) => {
-    for (const s of wave) rows.push({ workout, week: w + 1, order: 1, lift: 'Squat', sets: 1, reps: String(s.reps), pct: s.pct, amrap: s.amrap ? 'TRUE' : '' })
-    if (w < 3) rows.push({ workout, week: w + 1, order: 1, lift: 'Squat', sets: 5, reps: '10', pct: 50, notes: 'BBB' })
-  })
-  rows.push({ workout, order: 2, lift: 'Leg Curl', sets: 3, reps: '12', weight: 50 })
-  return rows
-}
-
-const topSet = (workout: string, lift: string, backoffs: number, reps: string, order: number): Row[] => [
-  { workout, order, lift, sets: 1, reps: '5', pct: 100, notes: 'top set' },
-  { workout, order, lift, sets: backoffs, reps, notes: 'back-off' },
-]
-
-/** Initial contents for every tab of a new tracker spreadsheet. */
-export function seedTabs(): Record<TabName, Cell[][]> {
-  const rows = (header: string[], objs: Row[]) => [header, ...objs.map((r) => header.map((h) => r[h] ?? ''))]
+export function seedBook(): Book {
   return {
-    Settings: [HEADERS.Settings, ...Object.entries(settingsToKv(DEFAULT_SETTINGS))],
-    Lifts: rows(HEADERS.Lifts, [
-      { lift: 'Squat', progression: 'cycle', training_max: 275, increment: 10 },
-      { lift: 'Bench', progression: 'reps', training_max: 185, increment: 5 },
-      { lift: 'Deadlift', progression: 'reps', training_max: 315, increment: 10 },
-    ]),
-    Workouts: rows(HEADERS.Workouts, [
-      { workout: 'Squat day', days: 'mon', every: 1, active: 'TRUE', cycle: 1, week: 1 },
-      { workout: 'Upper', days: 'wed', every: 1, active: 'TRUE', cycle: 1, week: 1 },
-      { workout: 'Pull', days: 'fri', every: 1, active: 'TRUE', cycle: 1, week: 1 },
-    ]),
-    Exercises: rows(HEADERS.Exercises, [
-      ...squatDay(),
-      ...topSet('Upper', 'Bench', 3, '8', 1),
-      { workout: 'Upper', order: 2, lift: 'DB Row', sets: 4, reps: '10', weight: 60 },
-      { workout: 'Upper', order: 3, lift: 'Chin-up', sets: 3, reps: '8', notes: 'bodyweight' },
-      ...topSet('Pull', 'Deadlift', 2, '5', 1),
-      { workout: 'Pull', order: 2, lift: 'Hanging Leg Raise', sets: 3, reps: '15', notes: 'bodyweight' },
-    ]),
-    Log: [HEADERS.Log],
-    TMHistory: [HEADERS.TMHistory],
-    Calendar: [HEADERS.Calendar],
+    tabs: [
+      tab(SETTINGS_TAB, 1, [['key', 'value'], ...Object.entries(settingsToKv(DEFAULT_SETTINGS))]),
+      tab(PROGRESSIONS_TAB, 2, [
+        ['# Waves for the Progression column. Cells: % of Max x reps ("+" = as many as possible), optionally x sets.'],
+        [],
+        ['5/3/1', 'Week 1', 'Week 2', 'Week 3', 'Deload'],
+        ['', '65% x5', '70% x3', '75% x5', '40% x5'],
+        ['', '75% x5', '80% x3', '85% x3', '50% x5'],
+        ['', '85% x5+', '90% x3+', '95% x1+', '60% x5'],
+        ['Increment', 10],
+        [],
+        ['5/3/1 BBB', 'Week 1', 'Week 2', 'Week 3', 'Deload'],
+        ['', '65% x5', '70% x3', '75% x5', '40% x5'],
+        ['', '75% x5', '80% x3', '85% x3', '50% x5'],
+        ['', '85% x5+', '90% x3+', '95% x1+', '60% x5'],
+        ['', '50% x10 x5', '50% x10 x5', '50% x10 x5'],
+        ['Increment', 10],
+      ]),
+      tab('Squat day', 3, workout('Mon', [
+        ['Squat', '', '5/3/1 BBB', 275, 'Boring But Big: 5x10 after the main sets'],
+        ['Leg Curl', '3x12 @50'],
+      ])),
+      tab('Upper', 4, workout('Wed', [
+        ['Bench', '1x5, 3x8', '+5', 185, 'top set, then back-offs'],
+        ['DB Row', '4x10 @60'],
+        ['Chin-up', '3x8', '', '', 'bodyweight'],
+      ])),
+      tab('Pull', 5, workout('Fri', [
+        ['Deadlift', '1x5, 2x5', '+10', 315],
+        ['Hanging Leg Raise', '3x15'],
+      ])),
+    ],
   }
 }

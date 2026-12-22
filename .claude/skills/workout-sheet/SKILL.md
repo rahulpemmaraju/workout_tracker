@@ -1,153 +1,132 @@
 ---
 name: workout-sheet
-description: Read or change the user's workout tracker Google Sheet from a plain-language request, through the project's CLI. Use it to port or write workouts ("Squat day", "Upper", "Pull"), edit wave weeks, sets, reps or percentages, add or remove exercises, swap an exercise or find alternatives, change training maxes or top-set weights, switch a lift between 5/3/1-style and top-set progression, change which days a workout recurs on, move or skip one workout date, see what's planned, look at past sessions, or undo a change. Triggers: "update my squat day", "add a week to the wave", "swap leg curls for something", "what can I do instead of", "set bench to 230", "move Thursday's workout to Saturday", "what's my squat day look like", "port my workout", "do upper every other week", "change my schedule".
+description: Read or change the user's workout tracker Google Sheet from a plain-language request, through the project's CLI. Use it to port or write workouts ("Squat day", "Upper", "Pull"), edit sets, reps, percentages or 5/3/1-style waves, add or remove exercises, swap an exercise or find alternatives, change training maxes or top-set weights, switch a lift between a wave and top-set progression, change which days a workout recurs on, move or skip a workout's next date, see what's planned, look at past sessions, log old sessions, or undo a change. Triggers: "update my squat day", "add a week to the wave", "swap leg curls for something", "what can I do instead of", "set bench to 230", "move Thursday's workout to Saturday", "what's my squat day look like", "port my workout", "do upper every other week", "change my schedule".
 ---
 
 # Workout sheet
 
-The tracker app keeps everything in a Google Sheet. Run `npm run -s sheet -- <command>` from the repo root to read and edit it. The CLI uses the app's own parsing and weight math, so a change the CLI accepts is read the same way by the app.
+The tracker app keeps everything in a Google Sheet that's laid out like a hand-written training log, so the user can also read and edit it directly. Run `npm run -s sheet -- <command>` from the repo root. The CLI uses the app's own parser and planner, so it makes exactly the edits the app would make.
+
+## The sheet
+
+- **`Settings`**: `key | value` rows (`unit`, `round_to`, `bar_weight`, `plates`).
+- **`Progressions`**: named waves for percentage programs (see below).
+- **One tab per workout** ("Squat day", "Upper"…). Any other tab with an `Exercise` header row is a workout too.
+
+A workout tab:
+
+```
+Days      | Mon
+Every     | 1 week
+          |
+Exercise  | Sets × Reps | Progression | Max   | Notes   | 2026-12-07           | 2026-12-14          | 2026-12-21 (next)
+Squat     |             | 5/3/1       | 275   |         | W1 180x5, 205x5, 235x8 | W2 195x3, 220x3, 250x5 | W3 205x5, 235x3, 260x1+
+Leg Curl  | 3x10-12 @50 |             |       | seat 4  | 50x12,12,11          | Nordic Curl: x6,6,5 | 50x12x3
+Calf Raise|             |             |       |         |                      | 90x15x3             |
+Session notes |         |             |       |         |                      | felt good           |
+```
+
+- Rows above the header: `Days` (`Mon, Thu`; blank = unscheduled), `Every` (`2 weeks`), `Start` (which weeks count for every-N), `Active` (`no` hides it), `Notes`.
+- **Columns A–E define the program.** A row with no Sets × Reps and no Progression is log-only (not planned), e.g. an exercise done once, or one that was swapped out.
+- **Each date column is a session**: one cell per exercise. The newest is on the right. The app writes a `<date> (next)` column with the planned sets for the next session; logging turns it into a plain date.
+- `Session notes` is the last row: per-session comments.
+
+**Cell shorthand**:
+- Log cells: `225x5, 205x8` · `155x8x3` (3 sets) · `70x12,12,11` · `BWx8` / `x8` · `BW+25x6` · `185x5+` (AMRAP) · `W2 …` (wave week) · `Nordic Curl: x6,6,5` (done instead of this row's exercise) · `(comment)`.
+- Sets × Reps: `3x10-12` · `1x5, 3x8` · `5x10 @50%` · `3x8 @135` · `2x5 @60% of Back Squat`. With a Max and no wave, the **first part is the top set at the Max**, and later parts without `@` are typed in during the workout (pre-filled from last time).
+- Progression: blank (none), `+5` (top set goes up 5 when every rep is hit, the top of a range like `6-8`; a miss keeps it), `5/3/1` (a wave from Progressions; Max is the training max, bumped by the wave's Increment after its last week), `5/3/1 +5` (wave with its own increment).
+- Max: training max (wave) or current top-set weight (`+N`). The same lift in several workouts shares one Max; set-lift changes it everywhere.
+
+**Progressions tab**: one block per wave, blank row between blocks, `#` rows are comments:
+
+```
+5/3/1     | Week 1  | Week 2  | Week 3  | Deload
+          | 65% x5  | 70% x3  | 75% x5  | 40% x5
+          | 75% x5  | 80% x3  | 85% x3  | 50% x5
+          | 85% x5+ | 90% x3+ | 95% x1+ | 60% x5
+Increment | 10
+```
+
+Cells are `% x reps` (`+` = AMRAP), optionally `x sets` (`50% x10 x5`). A blank cell = nothing that week. With a wave, the row's Sets × Reps holds extra work done every week (e.g. `5x10 @50%`).
+
+The wave week of the next session comes from the `W` tag in the `(next)` column (else the week after the last logged one). Change it with `schedule --week N`.
 
 ## Workflow
 
-1. **Look first.** `status` shows settings, workouts (days, interval, wave position, next date) and lifts. Before changing a workout, run `dump Exercises --workout "<name>"` or `workout "<name>" --week N`. Never guess at what's in the sheet.
-2. **Preview every write** with `--dry-run`. It prints a week-by-week diff and any validation errors, and writes nothing.
+1. **Look first.** `status` shows workouts (days, wave position, next date), lifts and warnings. Before changing a workout, run `dump "<tab>"` (exact cells with row numbers) or `workout "<name>" --week N` (computed weights). Never guess what's in the sheet.
+2. **Preview every write** with `--dry-run`. It prints the summary and every cell/row/column it would change, and writes nothing.
 3. **Apply.**
-   - Small, clear edits (one TM, one percentage, one move, one schedule change): show the user the dry-run summary, then apply.
-   - Bigger changes (creating, replacing or deleting a whole workout, or anything you had to interpret): show the dry-run output and ask before applying.
-4. **Verify.** After changing a workout or a TM, run `workout "<name>" --week N` and show the computed weights.
-5. **Tell the user** the app picks the change up when it's reopened or switched back to, or with Settings → Reload from sheet.
+   - Small, clear edits (one Max, one row, one move, one schedule change): show the dry-run summary, then apply.
+   - Bigger changes (creating, rewriting or deleting a workout, a new wave, anything you had to interpret): show the dry-run and ask first.
+4. **Verify.** After changing a workout, wave or Max, run `workout "<name>" --week N` and show the weights.
+5. **Tell the user** the app picks the change up when reopened, or with Settings → Reload from sheet.
 
-Every write backs up the tab first and prints the backup path. To undo, run `backups`, then `restore <file>`.
+Every write backs up the tabs it touches and prints the backup path. To undo: `backups`, then `restore <file> [--tab NAME]`.
 
-Small one-off changes can also be made in the app. On Today, ✎ Edit adds or removes sets and exercises and reorders them for that session, and "Save to <workout>" makes the change permanent. Mention this when the user is about to train.
+For edits the CLI doesn't cover (e.g. fixing a typo in an old log cell), tell the user which cell to change in the sheet; it's meant to be edited by hand.
 
 ## Commands
 
 ```
-status                                     JSON: settings, workouts, lifts, warnings
-dump <tab> [--workout X] [--lift X] [--last N]   tabs: Settings Lifts Workouts Exercises Log TMHistory Calendar
-workout [<name>] [--week N]                computed weights (default: today's or the next workout, at its current week)
-calendar [--from YYYY-MM-DD] [--days N]    done / planned / missed / moved workouts by date
-history <lift> [--last N]                  recent logged sets for a lift
-exercises <words>                          search the exercise library (no Google needed)
-similar <lift>                             library exercises for the same muscles (no Google needed)
+status                                     JSON: settings, workouts, lifts, progressions, warnings
+dump "<tab>"                               a tab's cells with row numbers (formulas as written)
+workout ["<name>"] [--week N]              computed weights (default: today's or the next workout)
+calendar [--from YYYY-MM-DD] [--days N]    done / planned / missed / moved by date
+history "<lift>" [--last N]                recent logged sets of a lift
+exercises <words> | similar "<lift>"       exercise library (no Google needed)
 
 put-workout "<name>" [--days mon,thu] [--every N] [--start YYYY-MM-DD] [--dry-run] < rows.json
-                                           create a workout or REPLACE all of its exercises (stdin or --file)
-schedule "<name>" [--days mon,thu|none] [--every N] [--start YYYY-MM-DD] [--active true|false]
-                  [--week N] [--cycle N] [--rename NEW] [--dry-run]
-delete-workout "<name>" [--dry-run]
-set-lift "<lift>" [--tm N] [--inc N] [--progression cycle|reps] [--reason TEXT] [--dry-run]
-set key=value ... [--dry-run]              unit round_to bar_weight plates
-swap "<old>" "<new>" [--workout X] [--tm N] [--dry-run]    permanent swap, in one workout or in all of them
-move "<workout>" <scheduled date> <new date> [--dry-run]
-skip "<workout>" <scheduled date> [--dry-run]
-unmove "<workout>" <scheduled date> [--dry-run]           undo a move or skip
-log-session "<workout>" --date YYYY-MM-DD [--week N] [--cycle N] [--note TEXT] [--dry-run] < sets.json
-                                           append a past session to the Log (e.g. porting old workouts)
-migrate [--dry-run]                        convert an old-format sheet (Programs tab) into workouts
-backups | restore <file>
+schedule "<name>" [--days mon,thu|none] [--every N] [--start D] [--active true|false] [--week N] [--rename NEW]
+delete-workout "<name>"                    deletes the tab, logged history included: confirm first
+set-lift "<lift>" [--max N] [--progression "5/3/1"|"+5"|none] [--workout X]
+set key=value ...                          unit round_to bar_weight plates
+put-progression "<name>" < wave.json       add or replace a wave
+swap "<old>" "<new>" [--workout X] [--max N]
+move "<workout>" <its next date> <new date> | skip "<workout>" <its next date> | unmove "<workout>"
+log-session "<workout>" --date YYYY-MM-DD [--note TEXT] < cells.json
+migrate [--dry-run]                        old-format sheet → workout tabs
+backups | restore <file> [--tab NAME]
 auth                                       sign the CLI in (opens the user's browser)
 ```
 
-To edit part of a workout, run `dump Exercises --workout "<name>"`, change the rows, then `put-workout` the full list. put-workout replaces every exercise row of that one workout and never touches other workouts. Pass the rows on stdin with a heredoc:
+**put-workout** sets columns A–E of one workout: the planned rows, in order. Existing rows are matched by exercise name, so their history stays in place. A planned row you leave out stops being planned: if it has logged sets it stays as a log-only row, otherwise it's deleted. Keys: `exercise` (required), `sets`, `progression`, `max`, `notes`.
 
 ```sh
 npm run -s sheet -- put-workout "Squat day" --days mon --dry-run <<'EOF'
-[ {"week":1,"order":1,"lift":"Squat","sets":1,"reps":5,"pct":65}, ... ]
+[
+  {"exercise": "Squat", "sets": "5x10 @50%", "progression": "5/3/1", "max": 275, "notes": "BBB after the main sets"},
+  {"exercise": "Leg Curl", "sets": "3x10-12 @50"},
+  {"exercise": "Hanging Leg Raise", "sets": "3x15"}
+]
 EOF
 ```
 
-## The data model
+**put-progression** wave.json: `{"weeks": [["65% x5","75% x5","85% x5+"], ["70% x3","80% x3","90% x3+"], ...], "labels": ["5s","3s","1s","Deload"], "increment": 10}`. Each inner array is one week's sets, top to bottom.
 
-**Workouts** has one row per named workout:
+**log-session** (porting old sessions) cells.json: `{"Back Squat": "W1 140x5, 165x5, 185x8", "Leg Curl": "70x12,12,11"}`. Each session goes in its own date column, in date order; exercises without a row get a log-only row. It doesn't change Maxes or the wave position (use `set-lift --max` / `schedule --week`). It refuses a second session of the same workout on the same date.
 
-| column | meaning |
-|---|---|
-| `workout` | the name, e.g. `Squat day`, `Upper`, `Pull` |
-| `days` | weekdays it recurs on, `mon,thu` (blank = unscheduled, can still be started by hand) |
-| `every` | every N weeks (default 1). For N > 1, `start` sets which weeks count. |
-| `active` | `FALSE` hides it from the calendar |
-| `cycle`, `week` | the wave position: the week this workout does **next** time. It moves forward only when the workout is finished, so a missed session doesn't skip a week. |
-
-**Exercises** has one row per prescription line:
-
-| key | meaning |
-|---|---|
-| `week` | wave week, 1..N. **Blank = every week.** The wave length N is the workout's highest week, and a workout with no weeks has no wave. Rows for one week are that week's blank rows plus its own rows, sorted by `order`. |
-| `order` | order within the workout. Consecutive rows with the same lift form one exercise. |
-| `lift` | exercise name. Spell lifts exactly as in Lifts. |
-| `sets`, `reps` | `sets` copies of this line. `reps` is text: `5`, `5+` (AMRAP), `8-12`. |
-| `pct` | % of the lift's weight in Lifts (see progression). Blank = not computed. |
-| `amrap` | `TRUE` marks AMRAP (same as `5+`) |
-| `weight` | fixed weight when `pct` is blank |
-| `base_lift` | take `pct` from another lift (front squat @60% of `Squat`) |
-| `notes` | shown under the exercise |
-
-If a row has neither `pct` nor `weight`, the user types the weight in the app, pre-filled from last time. Use this for back-off sets and accessories done by feel.
-
-**Lifts** columns: `lift`, `progression`, `training_max`, `increment`, `notes`. The progression decides what `training_max` means:
-
-- **`cycle`** (5/3/1-style): `training_max` is a TM. Exercise rows use percentages of it. When a workout finishes the last week of its wave, the app offers each of that workout's cycle lifts TM + `increment`.
-- **`reps`** (top set, linear): `training_max` is the **current top-set weight**. The top-set row uses `pct: 100`. Lighter variations use less than 100, which never triggers a bump. After a workout where every ≥100% set hit its reps, the weight goes up by `increment` automatically. A miss keeps it.
-
-**Calendar** holds pins only. `move` pins one date of one workout to another date (an empty date means skipped). Nothing else shifts. Dates without a pin follow `days`/`every`. A logged session counts for the nearest scheduled date within 3 days. Past dates with nothing logged show as missed.
-
-**Log** and **TMHistory** are history. Read them freely. Never rewrite them with restore unless the user explicitly asks.
-
-To add past sessions (porting old workouts), use `log-session`, oldest first: the app pre-fills hand-entered weights from the most recent session. Sets are `[{"lift":"Back Squat","weight":185,"reps":8,"target_weight":185,"target_reps":"5+"}, {"lift":"Dips","weight":15,"reps":8}, ...]`. Give `target_weight` only for programmed (%-based) sets, so accessories and back-offs pre-fill next time. It doesn't move the wave position: set that with `schedule --week/--cycle`. It refuses a second session of the same workout on the same date.
-
-An old sheet with a **Programs** tab (program/week/day rows) is converted automatically when the app opens, or with `migrate`. Each old day becomes a workout named "<first lift> day". The Programs tab is left in place as a backup.
+**move/skip** work on the next session only (the `(next)` column's date). Other dates follow the schedule.
 
 ## Recipes
 
 **Swapping an exercise.**
-1. Run `similar "<lift>"` and suggest 3–5 options that fit the user's equipment and the movement's role (main lift or accessory). Any name works. Prefer a library match, or the user's existing naming.
-2. Run `swap … [--workout X] --dry-run`. If the old lift is %-based, the new one needs its own weight: ask the user, or check `history "<new>"`.
+1. Run `similar "<lift>"` and suggest 3–5 options that fit the user's equipment and the movement's role. Any name works; prefer the user's own naming.
+2. `swap … [--workout X] --dry-run`. The new exercise gets its own row under the old one, with the same sets and progression; the old row keeps its history as log-only. If the old one used a Max, pass `--max` for the new one (ask, or check `history "<new>"`).
 
-For a swap that's only for today, tell them to tap **⇄ Swap** in the app.
+For a one-day swap, tell them to tap **⇄ Swap** in the app (it's logged as `New name: …` in the original row).
 
-**A 5/3/1 workout with accessories.** Tag the waved rows with a week. Leave rows that are the same every week blank:
+**A top-set lift:** `{"exercise":"Bench","sets":"1x5, 3x8","progression":"+5","max":225}` = a top set of 5 at 225 and 3 back-off sets of 8 typed in. Hitting 5 reps on the top set moves Max to 230.
 
-```json
-[
-  {"week":1,"order":1,"lift":"Squat","sets":1,"reps":5,"pct":65},
-  {"week":1,"order":2,"lift":"Squat","sets":1,"reps":5,"pct":75},
-  {"week":1,"order":3,"lift":"Squat","sets":1,"reps":"5+","pct":85},
-  {"week":2,"order":1,"lift":"Squat","sets":1,"reps":3,"pct":70},
-  "... weeks 2-4 ...",
-  {"order":10,"lift":"Leg Curl","sets":3,"reps":12,"weight":50}
-]
-```
+**A 5/3/1 lift:** `{"exercise":"Squat","progression":"5/3/1","max":300}` (the wave must exist in Progressions; the default sheet has `5/3/1` and `5/3/1 BBB`). Add same-every-week extras in `sets`, e.g. `"5x5 @65%"` for FSL.
 
-**A top-set workout (no wave):** no week column at all.
+**Porting the user's own workouts.** Ask for anything you can't infer: each workout's name and days, which lifts are waves vs top sets, their Maxes, and any custom wave. Then put-progression (if needed) and put-workout each workout with `--days` (dry-run first), log-session past sessions oldest first if they want history, and finish with `status`.
 
-```json
-[
-  {"order":1,"lift":"Bench","sets":1,"reps":5,"pct":100,"notes":"top set"},
-  {"order":2,"lift":"Bench","sets":3,"reps":8,"notes":"back-off"},
-  {"order":3,"lift":"DB Row","sets":4,"reps":10,"weight":60}
-]
-```
-
-Set the lifts to match, e.g. `set-lift Squat --progression cycle --tm 300 --inc 10` and `set-lift Bench --progression reps --tm 225 --inc 5`.
-
-**5/3/1 waves** (% of TM): W1 65/75/85 ×5,5,5+ · W2 70/80/90 ×3,3,3+ · W3 75/85/95 ×5,3,1+ · W4 deload 40/50/60 ×5. The "5/5/5" variant uses ×5 for every set in each week's percentages. FSL = first-set % for 5×5. BBB = 5×10 @50–60%.
-
-**Porting the user's own workouts.** Ask for anything you can't infer:
-- each workout's name and days
-- which lifts use 5/3/1 and which use top sets
-- TMs or top-set weights
-- wave length
-
-Then `put-workout` each one with `--days` (dry-run first), set the lifts, and finish with `status` to show the schedule.
-
-**Schedule changes.** Use `schedule "Upper" --days tue,fri`, or `--every 2` for every other week. To jump a workout to a wave week, use `schedule "Squat day" --week 3`. To stop a workout without deleting it, use `--active false`.
+**Schedule changes.** `schedule "Upper" --days tue,fri`, `--every 2` for every other week, `--week 3` to jump the next session to wave week 3, `--active false` to pause without deleting.
 
 ## When something fails
 
-- **"not signed in" / "login expired"**: run `npm run sheet -- auth` in the background. It opens a browser and waits up to 3 minutes. Tell the user to finish the Google sign-in in their browser, then retry. In Testing mode Google expires the CLI's login about weekly, so this is normal.
-- **"CLI_GOOGLE_CLIENT_ID … not set"**: the one-time CLI setup isn't done. Walk the user through README → "CLI and Claude skill".
-- **"old Programs format"**: run `migrate --dry-run`, show it, then `migrate`. Opening the app also does this.
-- **"No 'Workout Tracker' spreadsheet is visible"**: the CLI's OAuth client must be in the same Google Cloud project as the web app. Otherwise follow the error's fallback.
-- **Validation errors**: fix the rows. Never write around the validator by editing the sheet some other way.
+- **"not signed in" / "login expired"**: run `npm run sheet -- auth` in the background. It opens a browser and waits up to 3 minutes. Tell the user to finish the Google sign-in, then retry. In Testing mode Google expires the CLI's login about weekly.
+- **"CLI_GOOGLE_CLIENT_ID … not set"**: one-time CLI setup isn't done; see README → "CLI and Claude skill".
+- **"old one-row-per-set format"**: run `migrate --dry-run`, show it, ask, then `migrate`. Opening the app also does this. Old tabs are left in place.
+- **"No 'Workout Tracker' spreadsheet is visible"**: the CLI's OAuth client must be in the same Google Cloud project as the web app; otherwise follow the error's fallback.
+- **Validation errors**: fix the input. If the user wants something the shorthand can't express, put it in Notes and tell them.

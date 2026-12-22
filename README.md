@@ -3,82 +3,87 @@
 A small personal PWA for percentage-based, multi-week programs (5/3/1, 5/5/5, custom squat cycles…).
 Everything is stored in a Google Sheet that you own and can edit directly. There's no server and no database.
 
-- **Named workouts that recur.** "Squat day" on Mondays, "Upper" on Wednesdays, "Pull" every other Friday. Each is a block of rows in the sheet.
-- **Today's weights are computed** from your training maxes, rounded to your plates, with a per-side plate breakdown.
-- **Edit in the app.** Add or remove sets and exercises and reorder them for today. Keep the change for that session only, or save it to the workout.
-- **Logging** is one row per set in the `Log` tab.
-- **Progression is set per lift.** Use 5/3/1-style training maxes for some lifts and a top set that goes up when you hit your reps for others.
-- **Waves move forward when you train.** Each workout keeps its own place in its wave (week 1 → 4), so a missed session doesn't skip a week. After the last week, the app proposes TM bumps that you can edit or skip.
-- **Calendar.** Past sessions come from your Log, and upcoming ones from each workout's days. Move or skip one date, and see what you missed.
-- **Edit with Claude.** A CLI plus a Claude Code skill turn plain-language requests ("add a deload week to squat day", "bench top set is 230 now") into checked, backed-up sheet edits.
-- **Gym Wi-Fi friendly.** It opens from a local cache, keeps a workout in progress if you reload, and queues writes until you're back online.
+- **The sheet is the program.** Each workout is its own tab, laid out like a paper log: a row per exercise
+  (sets × reps, progression, max, notes), then a column per session (`225x5, 205x8`). Write programs and log
+  workouts right in the sheet if you like; the app reads the same shorthand.
+- **Named workouts that recur.** "Squat day" on Mondays, "Upper" on Wednesdays, "Pull" every other Friday.
+- **Today's weights are computed** from your maxes, rounded to your plates, with a per-side plate breakdown.
+- **Progression is set per lift.** A % wave from the `Progressions` tab (5/3/1 and friends) for some lifts, a
+  top set that goes up when you hit your reps for others.
+- **Edit in the app.** Add or remove sets and exercises and reorder them for today, then keep it for that session
+  only or save it to the workout.
+- **Calendar.** Past sessions come from the date columns, upcoming ones from each workout's days. Move or skip
+  the next one, and see what you missed.
+- **Edit with Claude.** A CLI plus a Claude Code skill turn plain-language requests ("add a deload week",
+  "bench top set is 230 now") into checked, backed-up sheet edits.
+- **Gym Wi-Fi friendly.** It opens from a local cache, keeps a workout in progress if you reload, and queues
+  writes until you're back online.
 
 ## The sheet
 
-On first sign-in the app creates a spreadsheet called **Workout Tracker** with these tabs:
+On first sign-in the app creates a spreadsheet called **Workout Tracker**:
 
 | Tab | What it holds |
 |---|---|
 | `Settings` | `unit` (lb/kg), `round_to`, `bar_weight`, `plates` (e.g. `45,35,25,10,5,2.5`) |
-| `Lifts` | `lift`, `progression` (`cycle` or `reps`), `training_max`, `increment`, `notes` |
-| `Workouts` | one row per named workout: `workout`, `days` (e.g. `mon,thu`), `every` (N weeks), `start`, `active`, `cycle`, `week` (its place in the wave), `notes` |
-| `Exercises` | one row per prescription line of a workout, see below |
-| `Log` | one row per completed set (append-only) |
-| `TMHistory` | every TM / top-set change, with the reason |
-| `Calendar` | one-off moves: `workout`, `from` (its scheduled date), `date` (blank = skipped), `note` |
+| `Progressions` | named % waves, e.g. `5/3/1` |
+| one tab per workout | its schedule, exercises and every session you've logged |
 
-Columns are matched **by header name**, so you can reorder them or add your own columns.
-
-### Writing workouts
-
-| column | meaning |
-|---|---|
-| `workout` | which workout the row belongs to (must match `Workouts`) |
-| `week` | wave week. **Blank = every week.** The wave length is the workout's highest week. A workout with no weeks has no wave. |
-| `order` | sort order within the workout |
-| `lift` | exercise name. Consecutive rows for the same lift are grouped into one exercise. |
-| `sets` | how many sets this row expands to (default 1) |
-| `reps` | target reps. `5+` means AMRAP. |
-| `pct` | % of training max (`85`, `85%`, or a %-formatted cell). Leave blank for fixed-weight work. |
-| `amrap` | `TRUE`/`x`/`yes` marks an AMRAP set |
-| `weight` | fixed weight when `pct` is blank. Blank both = bodyweight. |
-| `base_lift` | take `pct` from another lift's TM (e.g. Front Squat at 60% of `Squat`) |
-| `notes` | shown under the exercise |
-
-Example: Squat day, 5/3/1 week 1, plus BBB and an accessory that's the same every week:
+### A workout tab
 
 ```
-workout    week order lift      sets reps pct amrap weight
-Squat day  1    1     Squat     1    5    65
-Squat day  1    2     Squat     1    5    75
-Squat day  1    3     Squat     1    5    85  TRUE
-Squat day  1    4     Squat     5    10   50
-Squat day  2    1     Squat     1    3    70
-...
-Squat day       10    Leg Curl  3    12             50
+Days          | Mon
+Every         | 1 week
+              |
+Exercise      | Sets × Reps  | Progression | Max | Notes  | 2026-12-07             | 2026-12-14             | 2026-12-21 (next)
+Squat         |              | 5/3/1       | 275 |        | W1 180x5, 205x5, 235x8 | W2 195x3, 220x3, 250x5 | W3 205x5, 235x3, 260x1+
+Leg Curl      | 3x10-12 @50  |             |     | seat 4 | 50x12,12,11            | Nordic Curl: x6,6,5    | 50x12x3
+Calf Raise    |              |             |     |        |                        | 90x15x3                |
+Session notes |              |             |     |        |                        | felt good              |
 ```
 
-If a row has neither `pct` nor `weight`, you type the weight in the app (back-off sets, accessories by feel).
-The input is pre-filled with what you logged for that lift last time.
+- **Above the header**: `Days` (`Mon, Thu`, blank = start it by hand), `Every` (`2 weeks`), `Start` (which
+  weeks count for every-N), `Active` (`no` pauses it), `Notes`.
+- **Columns A–E are the program.** Headers are matched by name, so you can move them (and `Lift`, `TM`,
+  `Weight`… work too). A row with no Sets × Reps and no Progression is just logged, not planned.
+- **Each date column is a session**, newest on the right (columns A–E stay frozen). The app writes a
+  `<date> (next)` column with the next session's plan; logging the workout turns it into a plain date.
+  Typing a session in by hand works the same: add a date column and fill in the cells.
 
-Plate breakdowns are shown for lifts that have a row in `Lifts` (barbell lifts with a TM).
+**Shorthand.** In session cells: `225x5, 205x8` · `155x8x3` (3 sets) · `70x12,12,11` (reps per set) · `BWx8` or
+`x8` · `BW+25x6` · `185x5+` (AMRAP) · `W2 …` (wave week) · `Nordic Curl: x6,6,5` (done instead, i.e. a one-day
+swap) · `(any comment)`.
 
-### Progression per lift
+In Sets × Reps: `3x10-12` · `1x5, 3x8` · `5x10 @50%` (of the Max) · `3x8 @135` · `2x5 @60% of Back Squat`.
+Sets without a weight are typed in during the workout, pre-filled from last time.
 
-Each lift in `Lifts` picks one:
+### Progression
 
-- **`cycle`** (5/3/1-style): `training_max` is a TM, and exercise rows use `pct` of it. When a workout finishes the
-  last week of its wave, the app proposes TM + `increment` for its lifts (editable, or repeat with the same TMs).
-- **`reps`** (top set + back-offs): `training_max` is your **current top-set weight**. Write the top set as
-  `pct` = 100. After a workout where every set at ≥100% hit its target reps, it goes up by `increment`.
-  Miss a rep and it stays. Lighter days (<100%) never trigger a bump.
+The Progression column picks one per lift:
+
+- **blank**: nothing changes on its own.
+- **`+5`** (top set + back-offs): Max is your **current top-set weight**, and the first part of Sets × Reps is
+  the top set (`1x5, 3x8` = top set of 5, then 3 back-offs of 8). When every top-set rep is hit, Max goes up 5.
+  Miss one and it stays. A rep range needs its top: `1x6-8` goes up at 8 reps.
+- **`5/3/1`** (or any wave in `Progressions`): Max is a training max. Each session does that wave week's
+  sets, plus whatever is in Sets × Reps (e.g. BBB `5x10 @50%`). After the last week, the app proposes Max +
+  the wave's increment (editable, or repeat with the same max). `5/3/1 +5` overrides the increment.
+
+A lift used in several workouts shares one Max.
+
+The `Progressions` tab has one block per wave, with blank rows between blocks:
 
 ```
-workout  order lift   sets reps pct  notes
-Upper    1     Bench  1    5    100  top set
-Upper    2     Bench  3    8         back-off (typed in)
-Upper    3     DB Row 4    10        weight 60
+5/3/1     | Week 1  | Week 2  | Week 3  | Deload
+          | 65% x5  | 70% x3  | 75% x5  | 40% x5
+          | 75% x5  | 80% x3  | 85% x3  | 50% x5
+          | 85% x5+ | 90% x3+ | 95% x1+ | 60% x5
+Increment | 10
 ```
+
+Cells are `% x reps` (`+` = AMRAP), optionally `x sets` (`50% x10 x5`). Leave a cell blank to skip that set
+that week. Each workout keeps its own place in its wave: the next session's week is the `W` tag in its
+`(next)` column, so a missed session doesn't skip a week.
 
 ### Editing a workout in the app
 
@@ -88,14 +93,11 @@ On **Today**, **+ add set** under an exercise adds a set. Tap **✎ Edit** to ch
 - ↑ ↓ reorder exercises, 🗑 removes one
 - **+ Add exercise** (after the last exercise) adds one from your lifts or the library
 
-Changes apply to today only, and a bar says so. Tap **Save to <workout>** to keep them. For a workout with a wave you choose:
+Changes apply to today only, and a bar says so. **Save to <workout>** writes them to the workout's rows. An
+exercise you remove keeps its row if it has history; it just stops being planned.
 
-- **All weeks**: an exercise you changed is only changed in weeks where it was the same as this week's, so
-  5/3/1 waves stay intact. Added and removed exercises apply to every week.
-- **Only week N**: just this week.
-
-New workouts, their days, how often they repeat (every 1–4 weeks) and where they are in their wave are set in
-**Settings → Workouts**.
+New workouts, their days, how often they repeat (every 1–4 weeks), where they are in their wave and each
+lift's Max are set in **Settings**.
 
 ### Swapping exercises
 
@@ -103,29 +105,29 @@ Tap **⇄ Swap** on any exercise. You get alternatives that work the same muscle
 exercises and an 897-exercise library ([free-exercise-db](https://github.com/yuhonas/free-exercise-db), public
 domain, bundled so it works offline). You can also type any name. Then choose:
 
-- **Just this workout**: sets and reps stay the same. Weights use the new lift's own TM / top set if it has
-  one; otherwise you type them, pre-filled from the last time you did it. It's logged under the new name.
-- **From now on in <workout>** / **in every workout**: renames it in the `Exercises` tab. If the work is
-  %-based and the new lift has no weight yet, you're asked for one.
+- **Just this workout**: it's logged in the original row as `New name: 135x8, …`.
+- **From now on**: the new exercise gets its own row right under the old one, with the same sets and
+  progression. The old row keeps its history. If the work is based on a Max, you're asked for the new one's.
 
 `npm run exercises:update` refreshes the bundled library.
 
 ### Calendar
 
 Each workout lands on its days, every N weeks. Future dates show which wave week they'll be. Tap a day to see
-what you did or what's planned (with weights). From there you can **Start** it now, **Move** that one date, or
-**Skip** it. **Put back** undoes either. A logged session counts for the nearest scheduled date within 3 days.
-Past dates with nothing logged show as missed. Missing a session doesn't skip a wave week.
+what you did or what's planned (with weights). From there you can **Start** it now, or **Move** or **Skip** the
+workout's next session (that's the date of its `(next)` column). **Put back** undoes either. A logged session
+counts for the nearest scheduled date within 3 days. Past dates with nothing logged show as missed.
 
 ### Coming from the old format
 
-Sheets made by earlier versions had one `Programs` tab with program/week/day rows. On first open the app turns
-each old day into a workout named after its first lift ("Squat day", "Bench day"), on the weekdays from your old
-schedule and at your current position. The `Programs` tab is left alone as a backup, so you can delete it when
-you're happy. `npm run sheet -- migrate` does the same from the terminal.
+Sheets made by earlier versions stored one row per set (`Workouts`, `Exercises`, `Lifts`, `Log`… tabs). On first
+open the app converts them to workout tabs: your programs, maxes, waves (as `Progressions`), every logged
+session as a date column, and the next session at your current wave week. The old tabs are left alone, so you
+can check the result and delete them when you're happy. `npm run sheet -- migrate --dry-run` previews the same
+conversion from the terminal.
 
-**After editing the sheet**, tap *Reload from sheet* in *Settings*. The sheet is the source of truth.
-The seed TMs are placeholders, so set your own.
+**After editing the sheet by hand**, tap *Reload from sheet* in *Settings* (or just reopen the app). The seed
+workouts and maxes are placeholders, so replace them with your own.
 
 ## One-time Google Cloud setup (~10 min, free)
 
@@ -151,8 +153,9 @@ The app asks only for `drive.file`, so it can see the spreadsheet it created and
 ## CLI and Claude skill (optional, ~5 min)
 
 `npm run -s sheet -- help` lists commands for reading and editing the sheet from the terminal (status, show a
-workout's weights, create or replace a workout, change its schedule, set a lift, move or skip a date, undo). Every write backs up the tab first and
-supports `--dry-run`. The Claude Code skill in `.claude/skills/workout-sheet/` teaches Claude to use it, so in
+workout's weights, write a workout or a wave, change a schedule or a Max, swap, move or skip the next session,
+log old sessions, undo). They make the same edits as the app. Every write backs up the tabs it touches and
+supports `--dry-run`, which lists every cell it would change. The Claude Code skill in `.claude/skills/workout-sheet/` teaches Claude to use it, so in
 Claude Code you can just say things like *"port my workouts: …"*, *"swap squat day week 3 to 5/5/5"*, *"do Pull every
 other week"*, or *"move Friday's workout to Sunday"*.
 
@@ -193,18 +196,24 @@ npm test                       # unit tests for the plan/weight/calendar logic
   **Reconnect** banner appears (one tap, no consent screen). Logged sets wait in the queue meanwhile.
 - On a new device, signing in finds your existing sheet by name (`Workout Tracker`).
 - Switching lb↔kg doesn't convert numbers. It changes labels and suggests default bar/plates.
-- Don't rename the tabs. Columns can move.
+- Rename `Settings` and `Progressions` and the app won't find them. Workout tabs can be renamed (that renames
+  the workout), and columns can move.
 
 ## Code map
 
-- `cli/`: the sheet CLI (`sheet.ts` entry, `commands.ts`, `planEdit.ts`, `oauth.ts` desktop sign-in)
-- `src/lib/calendar.ts`: recurring dates per workout, pins (move/skip), done/missed matching
-- `src/lib/progression.ts`: cycle TM bumps and top-set (reps) progression
-- `src/lib/plan.ts`: resolves a workout's week into sets and weights, wave length and advancing
-- `src/lib/workoutEdit.ts`: today-only edits (sets, exercises, order) and saving them back to a workout
-- `src/lib/migrate.ts`: converts the old Programs tab into workouts
-- `src/lib/weights.ts`: rounding and plate math
-- `src/lib/sheetSchema.ts`: tab/column definitions, parsing, patching; `src/lib/seed.ts` holds the starter workouts
-- `src/lib/offlineQueue.ts`: queued writes to Sheets (read-modify-write for Settings/Lifts)
+- `cli/`: the sheet CLI (`sheet.ts` entry, `commands.ts`, `oauth.ts` desktop sign-in, `fakeSheets.ts` for tests)
+- `src/lib/notation.ts`: the cell shorthand (`225x5, 205x8`, `3x8 @135`, `65% x5+`, `5/3/1 +5`)
+- `src/lib/layout.ts`: finds things in tabs (header row, columns by name, exercise rows, date columns)
+- `src/lib/book.ts`: reads the whole sheet into what the app uses (workouts, lifts, plan, sessions)
+- `src/lib/edits.ts`: every change as steps (insert/move rows and columns, cell writes) planned against the sheet as
+  it is now; the same steps go to Google, to the CLI's `--dry-run`, and to the app's local copy
+- `src/lib/cells.ts`: a finished workout → log cells and the next `(next)` column; Today's edits → rows to save
+- `src/lib/plan.ts`: resolves a workout's week into sets and weights
+- `src/lib/progression.ts`: wave TM bumps and top-set (`+N`) progression
+- `src/lib/calendar.ts`: recurring dates per workout, moves via the `(next)` column, done/missed matching
+- `src/lib/workoutEdit.ts`: today-only edits (sets, exercises, order)
+- `src/lib/migrate.ts`: converts the old one-row-per-set format into workout tabs
+- `src/lib/weights.ts`: rounding and plate math; `src/lib/seed.ts`: the starter sheet
+- `src/lib/offlineQueue.ts`: queued changes, each planned against a fresh read of the sheet when sent
 - `src/lib/google/`: Google Identity Services token flow and the Sheets/Drive REST calls
 - `src/store.tsx`: app state (sign-in, sync, cache); `src/screens/`: UI

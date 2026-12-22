@@ -1,7 +1,10 @@
 import { useMemo, useState } from 'react'
 import { useApp } from '../store'
-import type { Pin, Snapshot } from '../lib/types'
-import { addDays, buildCalendar, todayIso, waveLabel, weekday, type DayEntry, type Occurrence, type Planned } from '../lib/calendar'
+import type { Snapshot } from '../lib/types'
+import {
+  addDays, buildCalendar, nextOccurrenceOf, scheduledAfter, todayIso, waveLabel, weekday, type DayEntry, type Occurrence, type Planned,
+} from '../lib/calendar'
+import { nextOp } from '../lib/cells'
 import { getWorkout } from '../lib/plan'
 import { summarizeExercise } from '../lib/format'
 import { Button } from '../components/Banner'
@@ -53,23 +56,19 @@ export function CalendarScreen({ snapshot, onStart }: Props) {
     setSelected(d)
     setMonth(d.slice(0, 7))
   }
-  const samePin = (p: Pin, workout: string, from: string) => norm(p.workout) === norm(workout) && p.from === from
-  /** Move one occurrence to another date ('' = skip it). */
-  const move = (occ: Occurrence, date: string) => {
-    if (date && date === occ.from) return unpin(occ.workout, occ.from)
-    const pin: Pin = { workout: occ.workout, from: occ.from, date, note: '' }
-    commit([{ type: 'calendar', edit: { pin } }], (s) => ({
-      ...s,
-      pins: [...s.pins.filter((p) => !samePin(p, occ.workout, occ.from)), pin],
-    }))
+  /** Date the workout's next session: its "(next)" column in the sheet. */
+  const setNext = (workout: string, date: string | null) => {
+    const w = snapshot.workouts.find((x) => norm(x.name) === norm(workout))
+    if (!w) return
+    commit([nextOp(snapshot, w.name, w.week, { date })])
     if (date) select(date)
   }
-  const unpin = (workout: string, from: string) => {
-    commit([{ type: 'calendar', edit: { unpin: { workout, from } } }], (s) => ({
-      ...s,
-      pins: s.pins.filter((p) => !samePin(p, workout, from)),
-    }))
-    select(from)
+  /** Move the next occurrence to another date ('' = skip it: on to the scheduled one after). */
+  const move = (occ: Occurrence, date: string) => setNext(occ.workout, date || scheduledAfter(snapshot, occ.workout, occ.from))
+  const unpin = (workout: string, from: string) => setNext(workout, from)
+  const isNext = (occ: Occurrence) => {
+    const n = nextOccurrenceOf(snapshot, occ.workout, today)
+    return !!n && n.occ.date === occ.date
   }
 
   return (
@@ -159,6 +158,7 @@ export function CalendarScreen({ snapshot, onStart }: Props) {
                 snapshot={snapshot}
                 today={today}
                 onStart={onStart}
+                movable={e.kind === 'planned' && isNext(e.occ)}
                 onMove={(date) => move(e.occ, date)}
                 onUnpin={() => unpin(e.occ.workout, e.occ.from)}
               />
@@ -191,6 +191,7 @@ function OccurrenceDetail({
   snapshot,
   today,
   onStart,
+  movable,
   onMove,
   onUnpin,
 }: {
@@ -198,6 +199,8 @@ function OccurrenceDetail({
   snapshot: Snapshot
   today: string
   onStart: (workout: string) => void
+  /** Only a workout's next occurrence can be moved (it's the sheet's "(next)" column). */
+  movable: boolean
   onMove: (date: string) => void
   onUnpin: () => void
 }) {
@@ -229,28 +232,33 @@ function OccurrenceDetail({
       {futureCycle && <p className="mt-1 text-xs font-medium text-warn">Weights use current maxes; they'll go up when this cycle starts.</p>}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Button onClick={() => onStart(occ.workout)}>Start {occ.workout}</Button>
-        <input
-          type="date"
-          min={today}
-          value={moveTo}
-          onChange={(e) => setMoveTo(e.target.value)}
-          className="field px-2 py-1.5 text-sm"
-          aria-label="move to date"
-        />
-        <Button variant="secondary" disabled={!moveTo} onClick={() => moveTo && onMove(moveTo)}>
-          Move
-        </Button>
-        {entry.kind === 'planned' && !occ.moved && (
-          <Button variant="ghost" onClick={() => onMove('')}>
-            Skip
-          </Button>
+        {movable && (
+          <>
+            <input
+              type="date"
+              min={today}
+              value={moveTo}
+              onChange={(e) => setMoveTo(e.target.value)}
+              className="field px-2 py-1.5 text-sm"
+              aria-label="move to date"
+            />
+            <Button variant="secondary" disabled={!moveTo} onClick={() => moveTo && onMove(moveTo)}>
+              Move
+            </Button>
+            {!occ.moved && (
+              <Button variant="ghost" onClick={() => onMove('')}>
+                Skip
+              </Button>
+            )}
+          </>
         )}
-        {occ.moved && (
+        {movable && occ.moved && (
           <Button variant="ghost" onClick={onUnpin}>
             Put back
           </Button>
         )}
       </div>
+      {entry.kind === 'planned' && !movable && <p className="mt-2 text-xs text-faint">Only the next {occ.workout} can be moved.</p>}
     </div>
   )
 }

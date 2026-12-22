@@ -29,14 +29,15 @@ export interface RepProgressionResult extends TmChange {
   detail: string
 }
 
+/** Target reps to count as a hit: a range ("6-8") needs its top. */
 const parseReps = (r: string) => {
-  const n = parseInt(r, 10)
-  return Number.isFinite(n) ? n : null
+  const nums = r.match(/\d+/g)
+  return nums ? Number(nums[nums.length - 1]) : null
 }
 
 /**
  * For "reps" lifts in a finished session: if every set at >=100% of the working weight was done
- * with at least the target reps (at least the target weight), the working weight goes up by `increment`.
+ * with at least the target reps (the top of a range like 6-8) at at least the target weight, the working weight goes up by `increment`.
  * Lifts whose progression sets weren't attempted at all are left out (no change, no message).
  */
 export function evaluateRepProgression(

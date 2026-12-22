@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { compressWeeks, cycleLiftsOf, expandWeeks, getWorkout, groupRows, nextWeek, waveLength, weekView } from './plan'
-import { parseSnapshot } from './sheetSchema'
-import { seedTabs } from './seed'
+import { cycleLiftsOf, getWorkout, groupRows, nextWeek, waveLength, weekView } from './plan'
+import { parseBook } from './book'
+import { seedBook } from './seed'
 import type { PlanRow } from './types'
 
-const snap = parseSnapshot(seedTabs())
+const snap = parseBook(seedBook())
 const { plan, lifts, settings } = snap
 
 describe('seed data', () => {
@@ -49,7 +49,7 @@ describe('getWorkout', () => {
   })
 
   it('top set at the working weight, back-offs typed in', () => {
-    const [bench] = getWorkout(plan, 'Upper', 1, lifts, settings, { bench: [155, 150] })
+    const [bench] = getWorkout(plan, 'Upper', 1, lifts, settings, { bench: [[185, 155, 150]] })
     expect(bench.sets.map((s) => [s.targetWeight, s.defaultWeight, s.drivesProgression])).toEqual([
       [185, 185, true], [null, 155, false], [null, 150, false], [null, 150, false],
     ])
@@ -70,30 +70,5 @@ describe('groupRows', () => {
   })
   it('exercise ids win', () => {
     expect(groupRows([r('A', 'x'), r('A', 'y')]).map((g) => g.key)).toEqual(['x', 'y'])
-  })
-})
-
-describe('expand / compress', () => {
-  it('round-trips a wave compactly', () => {
-    const rows = compressWeeks('Squat day', expandWeeks(plan, 'Squat day'))
-    const leg = rows.filter((x) => x.lift === 'Leg Curl')
-    expect(leg).toHaveLength(1)
-    expect(leg[0].week).toBeNull()
-    expect(rows.filter((x) => x.lift === 'Squat' && x.week === 2)).toHaveLength(4)
-    const again = parseSnapshot({ ...seedTabs() }).plan // sanity: same views from compressed rows
-    for (const w of [1, 2, 3, 4]) {
-      const a = weekView(rows, 'Squat day', w).map((x) => `${x.lift}${x.sets}x${x.reps}@${x.pct ?? x.weight}`)
-      const b = weekView(again, 'Squat day', w).map((x) => `${x.lift}${x.sets}x${x.reps}@${x.pct ?? x.weight}`)
-      expect(a).toEqual(b)
-    }
-  })
-
-  it('weeks with different exercises get every row tagged', () => {
-    const base = expandWeeks(plan, 'Squat day')
-    base[3] = base[3].filter((x) => x.lift !== 'Leg Curl') // deload without leg curls
-    const rows = compressWeeks('Squat day', base)
-    expect(rows.every((x) => x.week != null)).toBe(true)
-    expect(weekView(rows, 'Squat day', 4).map((x) => x.lift)).toEqual(['Squat', 'Squat', 'Squat'])
-    expect(weekView(rows, 'Squat day', 1).at(-1)?.lift).toBe('Leg Curl')
   })
 })

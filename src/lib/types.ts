@@ -11,18 +11,39 @@ export interface Settings {
 }
 
 /**
- * cycle: % of training max; TM goes up by `increment` when a workout finishes its last wave week (5/3/1 style).
- * reps:  training_max is the current top-set weight; it goes up by `increment` after a session where
- *        every set at >=100% of it hit its target reps (linear progression).
+ * Comes from an exercise row's Progression and Max columns:
+ * cycle: a wave template ("5/3/1"); Max is a training max, going up by `increment` when the workout
+ *        finishes the wave.
+ * reps:  "+5"; Max is the top-set weight, going up by `increment` after a session where every set at
+ *        >=100% of it hit its target reps.
+ * none:  Max is used for percentages but never changes by itself.
  */
-export type Progression = 'cycle' | 'reps'
+export type Progression = 'cycle' | 'reps' | 'none'
 
+/** A lift with a Max somewhere in the sheet. */
 export interface Lift {
   lift: string
   progression: Progression
   trainingMax: number | null
   increment: number
-  notes: string
+  /** The wave template's name, for cycle lifts. */
+  template: string
+}
+
+export interface TemplateSet {
+  sets: number
+  reps: string
+  amrap: boolean
+  pct: number | null
+  weight: number | null
+}
+
+/** A named wave in the Progressions tab: sets per week. */
+export interface Template {
+  name: string
+  labels: string[]
+  weeks: TemplateSet[][]
+  increment: number | null
 }
 
 /**
@@ -42,6 +63,11 @@ export interface Workout {
   /** The wave week to do next. */
   week: number
   notes: string
+  /**
+   * Date of the planned "(next)" column: undefined = there is none, null = it has no date. When it
+   * differs from the schedule, the next occurrence counts as moved there.
+   */
+  nextDate?: string | null
 }
 
 /** One line of a workout in the Exercises tab. */
@@ -61,10 +87,17 @@ export interface PlanRow {
   notes: string
   /** Only in a workout edited for today: which exercise the row belongs to (stable while editing). */
   ex?: string
+  /** The sheet row it comes from (its key in the workout tab). Unset for an exercise added today. */
+  src?: string
+  /** Comes from the row's wave template (vs. its Sets × Reps). */
+  wave?: boolean
 }
 
-/** Most recent logged weights per lift (lowercased name), for sets with no programmed weight. */
-export type LastWeights = Record<string, number[]>
+/**
+ * Set weights from the recent sessions a lift was logged in, most recent first (lowercased name), to
+ * pre-fill hand-entered sets.
+ */
+export type LastWeights = Record<string, (number | null)[][]>
 
 /** A workout at a point in its wave. */
 export interface WorkoutRef {
@@ -73,7 +106,7 @@ export interface WorkoutRef {
   week: number
 }
 
-/** One scheduled occurrence moved to another date (Calendar tab). date '' = skipped. */
+/** One scheduled occurrence moved to another date (from the "(next)" column). date '' = skipped. */
 export interface Pin {
   workout: string
   /** The date it was scheduled for. */
@@ -99,15 +132,30 @@ export interface LoggedSession extends WorkoutRef {
   sets: LoggedSet[]
 }
 
+/** An exercise row of a workout tab, as written. */
+export interface SheetRow {
+  workout: string
+  /** Stable id within the workout (normalized name + occurrence). */
+  key: string
+  name: string
+  sets: string
+  progression: string
+  max: number | null
+  notes: string
+  /** Prescribes something (vs. a row that only holds history). */
+  planned: boolean
+  /** Uses a wave template. */
+  template: string
+}
+
 export interface Snapshot {
   settings: Settings
   lifts: Lift[]
   workouts: Workout[]
   plan: PlanRow[]
+  rows: SheetRow[]
+  templates: Template[]
   lastWeights: LastWeights
   sessions: LoggedSession[]
-  pins: Pin[]
   warnings: string[]
-  /** Set when an old-format sheet (Programs tab) was converted; shown once. */
-  migrated?: string
 }

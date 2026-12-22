@@ -1,5 +1,6 @@
 import type { Cell } from '../types'
-import { HEADERS, TABS, headerIndex, objectToRow, type TabName } from '../sheetSchema'
+import type { Book } from '../layout'
+import { a1, type CellWrite, type Step } from '../edits'
 import { AuthRequiredError, NetworkError } from './errors'
 
 const SHEETS = 'https://sheets.googleapis.com/v4/spreadsheets'
@@ -59,134 +60,111 @@ export async function findSpreadsheet(): Promise<string | null> {
   return r.files[0]?.id ?? null
 }
 
-export async function createSpreadsheet(tabs: Record<TabName, Cell[][]>): Promise<string> {
-  const names = Object.keys(tabs) as TabName[]
-  const created = await api<{ spreadsheetId: string; sheets: { properties: { sheetId: number; title: string } }[] }>(
-    SHEETS,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        properties: { title: SPREADSHEET_TITLE },
-        sheets: names.map((title) => ({ properties: { title, gridProperties: { frozenRowCount: 1 } } })),
-      }),
-    },
-  )
+interface SheetMeta {
+  properties: { sheetId: number; title: string; gridProperties?: { rowCount?: number; columnCount?: number } }
+}
+
+/**
+ * Read every tab. UNFORMATTED_VALUE gives formulas' results (for the app); FORMULA gives the formulas
+ * themselves (for planning writes, so a formula is never overwritten by its value).
+ */
+export async function readBook(id: string, render: 'UNFORMATTED_VALUE' | 'FORMULA' = 'UNFORMATTED_VALUE'): Promise<Book> {
+  const meta = await api<{ sheets: SheetMeta[] }>(`${SHEETS}/${id}?fields=sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))`)
+  const tabs = meta.sheets.map((s) => s.properties)
+  if (tabs.length === 0) return { tabs: [] }
+  const ranges = tabs.map((t) => `ranges=${enc(q(t.title))}`).join('&')
+  const r = await api<{ valueRanges: { values?: Cell[][] }[] }>(`${SHEETS}/${id}/values:batchGet?${ranges}&valueRenderOption=${render}`)
+  return {
+    tabs: tabs.map((t, i) => ({
+      title: t.title,
+      sheetId: t.sheetId,
+      values: r.valueRanges[i]?.values ?? [],
+      rowCount: t.gridProperties?.rowCount ?? 1000,
+      colCount: t.gridProperties?.columnCount ?? 26,
+    })),
+  }
+}
+
+/** Cell writes as ranges: consecutive rows of one column become one range. */
+function ranges(writes: CellWrite[]) {
+  const out: { range: string; values: Cell[][] }[] = []
+  let cur: { tab: string; col: number; row0: number; values: Cell[] } | null = null
+  const flushCur = () => {
+    if (cur) out.push({ range: `${q(cur.tab)}!${a1(cur.row0, cur.col)}:${a1(cur.row0 + cur.values.length - 1, cur.col)}`, values: cur.values.map((v) => [v ?? '']) })
+  }
+  for (const w of writes) {
+    if (cur && cur.tab === w.tab && cur.col === w.col && cur.row0 + cur.values.length === w.row) cur.values.push(w.value)
+    else {
+      flushCur()
+      cur = { tab: w.tab, col: w.col, row0: w.row, values: [w.value] }
+    }
+  }
+  flushCur()
+  return out
+}
+
+/** Send a plan's steps in order. */
+export async function execute(id: string, steps: Step[]): Promise<void> {
+  for (const step of steps) {
+    if (step.kind === 'structure') {
+      if (step.requests.length) await api(`${SHEETS}/${id}:batchUpdate`, { method: 'POST', body: JSON.stringify({ requests: step.requests }) })
+    } else if (step.writes.length) {
+      await api(`${SHEETS}/${id}/values:batchUpdate`, {
+        method: 'POST',
+        body: JSON.stringify({ valueInputOption: 'RAW', data: ranges(step.writes) }),
+      })
+    }
+  }
+}
+
+/** Create the tracker spreadsheet with these tabs (workout tabs get their header frozen). */
+export async function createSpreadsheet(book: Book): Promise<string> {
+  const sheets = book.tabs.map((t) => {
+    const header = t.values.findIndex((r) => String(r[0] ?? '').toLowerCase() === 'exercise')
+    return {
+      properties: {
+        sheetId: t.sheetId,
+        title: t.title,
+        gridProperties: { rowCount: t.rowCount, columnCount: t.colCount, ...(header >= 0 ? { frozenRowCount: header + 1, frozenColumnCount: 5 } : {}) },
+      },
+    }
+  })
+  const created = await api<{ spreadsheetId: string }>(SHEETS, {
+    method: 'POST',
+    body: JSON.stringify({ properties: { title: SPREADSHEET_TITLE }, sheets }),
+  })
   const id = created.spreadsheetId
   await api(`${SHEETS}/${id}/values:batchUpdate`, {
     method: 'POST',
-    body: JSON.stringify({
-      valueInputOption: 'RAW',
-      data: names.map((t) => ({ range: `${q(t)}!A1`, values: tabs[t] })),
-    }),
+    body: JSON.stringify({ valueInputOption: 'RAW', data: book.tabs.map((t) => ({ range: `${q(t.title)}!A1`, values: t.values.map((r) => r.map((c) => c ?? '')) })) }),
   })
   // Bold header rows (cosmetic, ignore failures).
   await api(`${SHEETS}/${id}:batchUpdate`, {
     method: 'POST',
     body: JSON.stringify({
-      requests: created.sheets.map((s) => ({
-        repeatCell: {
-          range: { sheetId: s.properties.sheetId, startRowIndex: 0, endRowIndex: 1 },
-          cell: { userEnteredFormat: { textFormat: { bold: true } } },
-          fields: 'userEnteredFormat.textFormat.bold',
-        },
-      })),
+      requests: book.tabs.flatMap((t) => {
+        const header = t.values.findIndex((r) => String(r[0] ?? '').toLowerCase() === 'exercise')
+        return header < 0 ? [] : [{
+          repeatCell: {
+            range: { sheetId: t.sheetId, startRowIndex: header, endRowIndex: header + 1 },
+            cell: { userEnteredFormat: { textFormat: { bold: true } } },
+            fields: 'userEnteredFormat.textFormat.bold',
+          },
+        }]
+      }),
     }),
   }).catch(() => undefined)
   return id
 }
 
-/** Read whole tabs in one request. Tabs that don't exist come back missing. */
-export async function readTabs(id: string, tabs: readonly string[]): Promise<Partial<Record<string, Cell[][]>>> {
-  const meta = await api<{ sheets: { properties: { title: string } }[] }>(
-    `${SHEETS}/${id}?fields=sheets.properties.title`,
-  )
-  const existing = new Set(meta.sheets.map((s) => s.properties.title))
-  const wanted = tabs.filter((t) => existing.has(t))
-  if (wanted.length === 0) return {}
-  const ranges = wanted.map((t) => `ranges=${enc(q(t))}`).join('&')
-  const r = await api<{ valueRanges: { values?: Cell[][] }[] }>(
-    `${SHEETS}/${id}/values:batchGet?${ranges}&valueRenderOption=UNFORMATTED_VALUE`,
-  )
-  const out: Partial<Record<string, Cell[][]>> = {}
-  wanted.forEach((t, i) => (out[t] = r.valueRanges[i]?.values ?? []))
-  return out
-}
+export const sheetUrl = (id: string) => `https://docs.google.com/spreadsheets/d/${id}/edit`
 
-export async function readTab(id: string, tab: TabName): Promise<Cell[][]> {
-  const r = await api<{ values?: Cell[][] }>(
-    `${SHEETS}/${id}/values/${enc(q(tab))}?valueRenderOption=UNFORMATTED_VALUE`,
-  )
-  return r.values ?? []
-}
-
-export async function writeTab(id: string, tab: TabName, values: Cell[][]): Promise<void> {
-  await api(`${SHEETS}/${id}/values/${enc(`${q(tab)}!A1`)}?valueInputOption=RAW`, {
+/** Replace a whole tab's values (CLI restore). Formulas from a FORMULA backup are restored as formulas. */
+export async function restoreTab(id: string, tab: string, values: Cell[][], clearRows: number, clearCols: number): Promise<void> {
+  await api(`${SHEETS}/${id}/values/${enc(`${q(tab)}!A1:${a1(Math.max(clearRows, 1) - 1, Math.max(clearCols, 1) - 1)}`)}:clear`, { method: 'POST', body: '{}' })
+  if (values.length === 0) return
+  await api(`${SHEETS}/${id}/values/${enc(`${q(tab)}!A1`)}?valueInputOption=USER_ENTERED`, {
     method: 'PUT',
     body: JSON.stringify({ values: values.map((r) => r.map((c) => c ?? '')) }),
   })
-}
-
-export async function appendRows(id: string, tab: TabName, rows: Cell[][]): Promise<void> {
-  if (rows.length === 0) return
-  await api(
-    `${SHEETS}/${id}/values/${enc(`${q(tab)}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-    { method: 'POST', body: JSON.stringify({ values: rows.map((r) => r.map((c) => c ?? '')) }) },
-  )
-}
-
-/**
- * Append objects as rows, matched to the tab's header by name. A new tab, or one from an older version
- * missing columns (e.g. Log without `workout`), gets the missing columns added to its header first.
- */
-export async function appendObjects(id: string, tab: TabName, objects: Record<string, Cell>[]): Promise<void> {
-  if (objects.length === 0) return
-  let header = await readHeader(id, tab)
-  const have = headerIndex(header)
-  const missing = [...new Set([...HEADERS[tab], ...objects.flatMap(Object.keys)])].filter((k) => !have.has(k))
-  if (header.length === 0 || missing.some((k) => objects.some((o) => o[k] != null && o[k] !== ''))) {
-    header = [...header, ...missing]
-    await writeTab(id, tab, [header])
-  }
-  await appendRows(id, tab, objects.map((o) => objectToRow(header, o)))
-}
-
-/** Add any missing app tabs (e.g. if the user deleted Log or TMHistory). */
-export async function ensureTabs(id: string): Promise<void> {
-  const meta = await api<{ sheets: { properties: { title: string } }[] }>(
-    `${SHEETS}/${id}?fields=sheets.properties.title`,
-  )
-  const existing = new Set(meta.sheets.map((s) => s.properties.title))
-  const missing = Object.values(TABS).filter((t) => !existing.has(t))
-  if (missing.length === 0) return
-  await api(`${SHEETS}/${id}:batchUpdate`, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: missing.map((title) => ({ addSheet: { properties: { title, gridProperties: { frozenRowCount: 1 } } } })),
-    }),
-  })
-  await api(`${SHEETS}/${id}/values:batchUpdate`, {
-    method: 'POST',
-    body: JSON.stringify({
-      valueInputOption: 'RAW',
-      data: missing.map((t) => ({ range: `${q(t)}!A1`, values: [HEADERS[t]] })),
-    }),
-  })
-}
-
-export const sheetUrl = (id: string) => `https://docs.google.com/spreadsheets/d/${id}/edit`
-
-export async function readHeader(id: string, tab: TabName): Promise<Cell[]> {
-  const r = await api<{ values?: Cell[][] }>(`${SHEETS}/${id}/values/${enc(`${q(tab)}!1:1`)}`)
-  return r.values?.[0] ?? []
-}
-
-/** Clear a range, e.g. leftover rows after rewriting a tab with fewer rows. */
-export async function clearRange(id: string, range: string): Promise<void> {
-  await api(`${SHEETS}/${id}/values/${enc(range)}:clear`, { method: 'POST', body: '{}' })
-}
-
-/** Rewrite a whole tab: write the grid from A1 and clear any rows below it. */
-export async function replaceTab(id: string, tab: TabName, values: Cell[][]): Promise<void> {
-  await writeTab(id, tab, values)
-  await clearRange(id, `${q(tab)}!A${values.length + 1}:ZZZ`)
 }

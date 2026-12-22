@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useApp } from '../store'
-import type { Cell, LoggedSession, PlanRow, Snapshot, WorkoutRef } from '../lib/types'
+import type { LoggedSession, PlanRow, Snapshot, WorkoutRef } from '../lib/types'
 import {
   cycleLiftsOf, groupRows, nextWeek, resolveDay, waveLength, weekView, type PlannedExercise, type PlannedSet,
 } from '../lib/plan'
@@ -10,10 +10,10 @@ import type { QueueOp } from '../lib/offlineQueue'
 import { formatWeight } from '../lib/weights'
 import { lastTime, summarizeSets } from '../lib/format'
 import { hasProgress, loadSession, newSession, saveSession, setKey, type Session, type SetLog } from '../lib/session'
-import { applyWorkoutPatch, num, TABS } from '../lib/sheetSchema'
+import { num } from '../lib/sheetSchema'
+import { loggedCells, nextOp, rowsToSave } from '../lib/cells'
 import {
-  addExercise, addSet, applyWorkoutEdit, editedFrom, editSet, moveExercise, removeExercise, removeSet, sameAsPlan,
-  shiftLogged, type SetChange, type WorkoutEdit,
+  addExercise, addSet, editSet, moveExercise, removeExercise, removeSet, sameAsPlan, shiftLogged, type SetChange,
 } from '../lib/workoutEdit'
 import { PlateBar } from '../components/PlateBar'
 import { Banner, Button } from '../components/Banner'
@@ -63,7 +63,7 @@ export function Today({ snapshot }: { snapshot: Snapshot }) {
     return (
       <div className="card p-4 text-sm">
         <p className="font-semibold">No workouts yet.</p>
-        <p className="mt-1 text-muted">Add one under Settings → Workouts, or in the Workouts and Exercises tabs of the sheet.</p>
+        <p className="mt-1 text-muted">Add one under Settings → Workouts, or add a tab to the sheet with an Exercise header row.</p>
       </div>
     )
   }
@@ -178,7 +178,6 @@ function WorkoutScreen({
   const [swapping, setSwapping] = useState<PlannedExercise | null>(null)
   const [editing, setEditing] = useState(false)
   const [adding, setAdding] = useState(false)
-  const [savingScope, setSavingScope] = useState(false)
 
   const setSession = (s: Session) => {
     setSessionState(s)
@@ -268,139 +267,53 @@ function WorkoutScreen({
     setSession({ ...session, rows: undefined, swaps: {}, sets: {} })
   }
 
-  const saveToWorkout = (allWeeks: boolean) => {
+  const saveToWorkout = () => {
     if (!session.rows) return
-    const edit: WorkoutEdit = {
-      workout: session.workout,
-      week: session.week,
-      allWeeks,
-      original: view,
-      edited: editedFrom(session.rows, view),
-    }
-    const applied = applyWorkoutEdit(plan, edit)
-    commit([{ type: 'editWorkout', edit }], (snap) => ({ ...snap, plan: applyWorkoutEdit(snap.plan, edit).plan }))
+    const { rows: desired, waveChanged } = rowsToSave(snapshot, session.workout, session.rows, view)
+    commit([{ type: 'saveWorkout', workout: session.workout, rows: desired }])
     // Today's rows keep their exercise ids (so logged sets stay put) and now match the plan.
-    const weeks = (ws: number[]) => `week${ws.length === 1 ? '' : 's'} ${ws.join(', ')}`
     setSaved(
       [
-        length > 1 ? `Saved to ${session.workout}, ${weeks(applied.weeks)}.` : `Saved to ${session.workout}.`,
-        ...[...applied.kept].map(([lift, ws]) => `${lift} is different in ${weeks(ws)}, so it was left as is there.`),
+        `Saved to ${session.workout}.`,
+        ...waveChanged.map((l) => `${l}'s wave sets come from the Progressions tab, so those changes are for today only.`),
       ].join('\n'),
     )
-    setSavingScope(false)
     setEditing(false)
   }
 
   // ---------- finishing ----------
 
+  const performed = (ex: PlannedExercise, setNo: number) => {
+    const l = session.sets[setKey(ex.key, setNo)]
+    const set = ex.sets.find((x) => x.setNo === setNo)
+    if (!l || !set) return undefined
+    return { done: l.done, weight: num(l.weight) ?? set.defaultWeight, reps: num(l.reps) ?? num(set.reps) }
+  }
+
   const finish = () => {
     setEditing(false)
-    const timestamp = new Date().toISOString()
-    const logRows: Record<string, Cell>[] = []
-    for (const ex of exercises) {
-      for (const s of ex.sets) {
-        const log = session.sets[setKey(ex.key, s.setNo)]
-        if (!log?.done) continue
-        logRows.push({
-          timestamp,
-          date: today,
-          session_id: session.id,
-          workout: session.workout,
-          cycle: session.cycle,
-          week: session.week,
-          lift: ex.lift,
-          set_no: s.setNo,
-          target_weight: s.targetWeight ?? '',
-          target_reps: s.amrap ? `${s.reps}+` : s.reps,
-          actual_weight: num(log.weight) ?? s.defaultWeight ?? '',
-          actual_reps: num(log.reps) ?? num(s.reps) ?? s.reps,
-          amrap: s.amrap ? 'TRUE' : '',
-          notes: [logRows.length === 0 ? session.notes : '', ex.swappedFrom ? `instead of ${ex.swappedFrom}` : '']
-            .filter(Boolean)
-            .join(' · '),
-        })
-      }
-    }
-    if (logRows.length === 0 && !confirm(`No sets are checked. Skip this ${session.workout} and move on?`)) return
+    const cells = loggedCells(exercises, performed, session.week)
+    const setCount = exercises.reduce((n, ex) => n + ex.sets.filter((s) => performed(ex, s.setNo)?.done).length, 0)
+    if (setCount === 0 && !confirm(`No sets are checked. Skip this ${session.workout} and move on?`)) return
 
-    const logged: LoggedSession | null = logRows.length
-      ? {
-          workout: session.workout,
-          cycle: session.cycle,
-          week: session.week,
-          id: session.id,
-          date: today,
-          notes: session.notes,
-          sets: logRows.map((r) => ({
-            lift: String(r.lift),
-            setNo: Number(r.set_no),
-            targetWeight: num(r.target_weight),
-            targetReps: String(r.target_reps),
-            weight: num(r.actual_weight),
-            reps: num(r.actual_reps),
-            amrap: r.amrap === 'TRUE',
-          })),
-        }
-      : null
-    const ops: QueueOp[] = logRows.length ? [{ type: 'append', tab: TABS.log, objects: logRows }] : []
-
-    // "reps" lifts: add weight if every top set hit its reps.
-    const repResults = evaluateRepProgression(
-      exercises,
-      (ex, setNo) => {
-        const l = session.sets[setKey(ex.key, setNo)]
-        const set = ex.sets.find((x) => x.setNo === setNo)
-        if (!l || !set) return undefined
-        return { done: l.done, weight: num(l.weight) ?? set.defaultWeight, reps: num(l.reps) ?? num(set.reps) }
-      },
-      lifts,
-    )
+    const ops: QueueOp[] = cells.length ? [{ type: 'log', workout: session.workout, date: today, cells, notes: session.notes }] : []
+    // "+5" lifts: add weight if every top set hit its reps.
+    const repResults = evaluateRepProgression(exercises, performed, lifts)
     const bumped = repResults.filter((r) => r.newTm !== r.oldTm)
-    if (bumped.length) {
-      ops.push(
-        { type: 'lifts', patches: bumped.map((r) => ({ lift: r.lift, trainingMax: r.newTm })) },
-        {
-          type: 'append',
-          tab: TABS.tmHistory,
-          objects: bumped.map((r) => ({ date: today, lift: r.lift, old_tm: r.oldTm ?? '', new_tm: r.newTm, reason: `top set hit: ${r.detail}` })),
-        },
-      )
-    }
+    for (const r of bumped) ops.push({ type: 'setMax', lift: r.lift, value: r.newTm })
 
     // The workout's wave moves on. At the end of it, its cycle lifts' TM bumps are offered first.
     const next = nextWeek(session.week, session.cycle, length)
     const proposals = next.cycleComplete ? proposeTmBumps(lifts, cycleLiftsOf(plan, session.workout, lifts)) : []
     const holdForBumps = next.cycleComplete && proposals.length > 0
-    const position = { name: workout?.name ?? session.workout, week: next.week, cycle: next.cycle }
-    const moves = !!workout && !holdForBumps && (workout.week !== next.week || workout.cycle !== next.cycle)
-    if (moves) ops.push({ type: 'workouts', patches: [position] })
+    let after = commit(ops) ?? snapshot
+    if (!holdForBumps && workout) after = commit([nextOp(after, workout.name, next.week, { after: today })]) ?? after
 
-    const local = (s: Snapshot): Snapshot => {
-      const lastWeights = { ...s.lastWeights }
-      const manual = new Map<string, number[]>()
-      for (const r of logRows) {
-        if (r.target_weight !== '' || typeof r.actual_weight !== 'number') continue
-        const k = String(r.lift).toLowerCase()
-        manual.set(k, [...(manual.get(k) ?? []), r.actual_weight])
-      }
-      for (const [k, w] of manual) lastWeights[k] = w
-      return {
-        ...s,
-        lastWeights,
-        sessions: logged ? [...s.sessions, logged] : s.sessions,
-        lifts: s.lifts.map((l) => {
-          const b = bumped.find((x) => x.lift === l.lift)
-          return b ? { ...l, trainingMax: b.newTm } : l
-        }),
-        workouts: moves ? s.workouts.map((w) => (w.name === position.name ? applyWorkoutPatch(w, position) : w)) : s.workouts,
-      }
-    }
-    commit(ops, local)
     if (holdForBumps) {
       setSession(sessionFor({ workout: session.workout, cycle: session.cycle, week: session.week })) // logged; cleared until the bumps are settled
-      setPendingCycle({ workout: position.name, cycle: session.cycle, proposals })
+      setPendingCycle({ workout: workout?.name ?? session.workout, cycle: session.cycle, proposals })
     } else {
-      const d = defaultWorkout(local(snapshot))
+      const d = defaultWorkout(after)
       setSession(sessionFor(d?.ref ?? { workout: session.workout, cycle: next.cycle, week: next.week }))
     }
     const progressLines = repResults.map((r) =>
@@ -410,7 +323,7 @@ function WorkoutScreen({
     )
     onFinished(
       [
-        logRows.length ? `Logged ${logRows.length} set${logRows.length === 1 ? '' : 's'} of ${session.workout}.` : `${session.workout} skipped.`,
+        setCount ? `Logged ${setCount} set${setCount === 1 ? '' : 's'} of ${session.workout}.` : `${session.workout} skipped.`,
         ...(next.cycleComplete && !holdForBumps ? [`${session.workout}: cycle ${next.cycle} starts next time.`] : []),
         ...progressLines,
       ].join('\n'),
@@ -421,35 +334,12 @@ function WorkoutScreen({
     if (!pendingCycle) return
     const cycle = pendingCycle.cycle + 1
     const applied = changes.filter((c) => c.newTm !== c.oldTm)
-    const position = { name: pendingCycle.workout, cycle, week: 1 }
-    const local = (s: Snapshot): Snapshot => ({
-      ...s,
-      lifts: s.lifts.map((l) => {
-        const c = applied.find((a) => a.lift === l.lift)
-        return c ? { ...l, trainingMax: c.newTm } : l
-      }),
-      workouts: s.workouts.map((w) => (norm(w.name) === norm(position.name) ? applyWorkoutPatch(w, position) : w)),
-    })
-    commit(
-      [
-        ...(applied.length
-          ? [
-              { type: 'lifts' as const, patches: applied.map((c) => ({ lift: c.lift, trainingMax: c.newTm })) },
-              {
-                type: 'append' as const,
-                tab: TABS.tmHistory,
-                objects: applied.map((c) => ({
-                  date: today, lift: c.lift, old_tm: c.oldTm ?? '', new_tm: c.newTm, reason: `${pendingCycle.workout} cycle ${cycle - 1} complete`,
-                })),
-              },
-            ]
-          : []),
-        { type: 'workouts', patches: [position] },
-      ],
-      local,
-    )
-    const d = defaultWorkout(local(snapshot))
-    setSession(sessionFor(d?.ref ?? { workout: position.name, cycle, week: 1 }))
+    let after = commit(applied.map((c) => ({ type: 'setMax' as const, lift: c.lift, value: c.newTm }))) ?? snapshot
+    if (after.workouts.some((w) => norm(w.name) === norm(pendingCycle.workout))) {
+      after = commit([nextOp(after, pendingCycle.workout, 1, { after: today })]) ?? after
+    }
+    const d = defaultWorkout(after)
+    setSession(sessionFor(d?.ref ?? { workout: pendingCycle.workout, cycle, week: 1 }))
     setPendingCycle(null)
     onFinished(`${pendingCycle.workout}: cycle ${cycle} starts next time.`)
   }
@@ -468,19 +358,17 @@ function WorkoutScreen({
       setSession({ ...session, swaps, sets: withoutSets(session, ex.key) })
       setSaved(`${c.to} instead of ${original} for this workout.`)
     } else {
-      const rename = { from: original, to: c.to, ...(c.scope === 'workout' ? { workout: session.workout } : {}) }
-      const ops: QueueOp[] = [{ type: 'renameLift', rename }]
-      if (c.newLift) ops.push({ type: 'lifts', patches: [{ ...c.newLift, trainingMax: c.newLift.trainingMax ?? undefined }] })
-      const renamed = (r: PlanRow) =>
-        norm(r.lift) === norm(original) && (rename.workout == null || norm(r.workout) === norm(rename.workout)) ? { ...r, lift: c.to } : r
-      commit(ops, (snap) => ({
-        ...snap,
-        plan: snap.plan.map(renamed),
-        lifts: c.newLift && !snap.lifts.some((l) => norm(l.lift) === norm(c.to)) ? [...snap.lifts, { ...c.newLift, notes: '' }] : snap.lifts,
-      }))
+      commit([{
+        type: 'swap',
+        from: original,
+        to: c.to,
+        ...(c.scope === 'workout' ? { workout: session.workout } : {}),
+        ...(c.newLift?.trainingMax != null ? { max: c.newLift.trainingMax } : {}),
+      }])
       delete swaps[ex.key]
-      setSession({ ...session, swaps, rows: session.rows?.map(renamed), sets: withoutSets(session, ex.key) })
-      setSaved(`${original} → ${c.to} ${c.scope === 'workout' ? `in ${session.workout}` : 'in every workout'}.`)
+      // The swapped-in exercise is a new row in the sheet: start today's copy over from the plan.
+      setSession({ ...session, swaps, rows: undefined, sets: withoutSets(session, ex.key) })
+      setSaved(`${original} → ${c.to} ${c.scope === 'workout' ? `in ${session.workout}` : 'in every workout'}. ${original}'s row keeps its history.`)
     }
     setSwapping(null)
   }
@@ -575,37 +463,18 @@ function WorkoutScreen({
             </button>
           )}
         </div>
-        {!workout && <p className="mt-2 text-xs font-medium text-warn">"{session.workout}" isn't in the Workouts tab any more.</p>}
+        {!workout && <p className="mt-2 text-xs font-medium text-warn">There's no "{session.workout}" tab any more.</p>}
       </div>
 
       {changed && (
         <div className="card mb-5 border-dashed p-3 text-sm" role="region" aria-label="unsaved changes">
-          {!savingScope ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="min-w-0 flex-1 font-medium">Changed for today only.</span>
-              <Button onClick={() => (length > 1 ? setSavingScope(true) : saveToWorkout(false))}>Save to {session.workout}</Button>
-              <Button variant="ghost" onClick={resetEdits}>
-                Reset
-              </Button>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <p className="font-medium">Save to {session.workout} for…</p>
-              <div className="flex flex-wrap gap-2">
-                <Button onClick={() => saveToWorkout(true)}>All {length} weeks</Button>
-                <Button variant="secondary" onClick={() => saveToWorkout(false)}>
-                  Only week {session.week}
-                </Button>
-                <Button variant="ghost" onClick={() => setSavingScope(false)}>
-                  Cancel
-                </Button>
-              </div>
-              <p className="text-xs text-muted">
-                All weeks: an exercise you changed is only changed in weeks where it's the same as this week's, so 5/3/1
-                waves stay as they are.
-              </p>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="min-w-0 flex-1 font-medium">Changed for today only.</span>
+            <Button onClick={saveToWorkout}>Save to {session.workout}</Button>
+            <Button variant="ghost" onClick={resetEdits}>
+              Reset
+            </Button>
+          </div>
         </div>
       )}
 
@@ -751,7 +620,7 @@ function ExerciseCard({
         <h2 className="min-w-0 flex-1 truncate text-lg font-bold">{ex.lift}</h2>
         {ex.tmLift && !editing && (
           <span className="text-xs font-medium text-muted">
-            {tmLift?.progression === 'reps' ? 'top set' : 'TM'} {tm != null ? formatWeight(tm) : '?'}
+            {tmLift?.progression === 'cycle' ? 'TM' : tmLift?.progression === 'reps' ? 'top set' : 'max'} {tm != null ? formatWeight(tm) : '?'}
             {ex.tmLift !== ex.lift ? ` (${ex.tmLift})` : ''}
           </span>
         )}

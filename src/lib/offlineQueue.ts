@@ -1,27 +1,14 @@
 // Every write goes through this queue: it's saved to localStorage first, then flushed to
 // Sheets in order. Bad gym signal or an expired token just leaves ops queued until later.
-// Settings/Lifts/Workouts/Exercises ops are read-modify-write when flushed, so edits made directly in the
-// sheet in the meantime aren't overwritten.
+// Each op is planned against the sheet as it is when it's sent (cells are found by name), so edits
+// made directly in the sheet in the meantime aren't overwritten or misplaced.
 
-import type { Cell } from './types'
-import {
-  patchCalendarValues, patchLiftValues, patchSettingsValues, patchWorkoutValues,
-  renameLiftInPlan, renameWorkoutIn, replaceWorkoutRows,
-  type CalendarEdit, type LiftPatch, type RenameLift, type TabName, type WorkoutPatch,
-} from './sheetSchema'
-import { appendObjects, ensureTabs, readTab, writeTab } from './google/sheets'
-import { applyWorkoutEditToValues, type WorkoutEdit } from './workoutEdit'
+import { execute, readBook } from './google/sheets'
+import { planOps, PlanError, type Op } from './edits'
 
-export type QueueOp =
-  | { type: 'append'; tab: TabName; objects: Record<string, Cell>[] }
-  | { type: 'settings'; patch: Record<string, string | number> }
-  | { type: 'lifts'; patches: LiftPatch[] }
-  | { type: 'calendar'; edit: CalendarEdit }
-  | { type: 'renameLift'; rename: RenameLift }
-  | { type: 'editWorkout'; edit: WorkoutEdit }
-  | { type: 'workouts'; patches: WorkoutPatch[] }
-  /** Remove a workout and its Exercises rows. */
-  | { type: 'deleteWorkout'; name: string }
+export type QueueOp = Op
+
+const KNOWN = new Set(['log', 'next', 'setMax', 'schedule', 'addWorkout', 'renameWorkout', 'deleteWorkout', 'saveWorkout', 'swap', 'settings', 'progression'])
 
 interface Entry {
   id: string
@@ -71,57 +58,20 @@ export function enqueue(...ops: QueueOp[]) {
 }
 
 async function run(spreadsheetId: string, op: QueueOp) {
-  switch (op.type) {
-    case 'append':
-      await appendObjects(spreadsheetId, op.tab, op.objects)
-      return
-    case 'settings': {
-      const values = await readTab(spreadsheetId, 'Settings')
-      await writeTab(spreadsheetId, 'Settings', patchSettingsValues(values, op.patch))
-      return
-    }
-    case 'lifts': {
-      const values = await readTab(spreadsheetId, 'Lifts')
-      await writeTab(spreadsheetId, 'Lifts', patchLiftValues(values, op.patches))
+  if (!KNOWN.has(op.type)) return // queued by an older version of the app, for tabs that are no longer used
+  const book = await readBook(spreadsheetId, 'FORMULA')
+  let steps
+  try {
+    steps = planOps(book, [op]).steps
+  } catch (e) {
+    // The sheet no longer has what this change was for (e.g. the workout tab was deleted): drop it.
+    if (e instanceof PlanError) {
+      console.warn('Dropped a queued change:', e.message)
       return
     }
-    case 'renameLift': {
-      const values = await readTab(spreadsheetId, 'Exercises')
-      const r = renameLiftInPlan(values, op.rename)
-      if (r.count > 0) await writeTab(spreadsheetId, 'Exercises', r.values)
-      return
-    }
-    case 'editWorkout': {
-      const values = await readTab(spreadsheetId, 'Exercises')
-      await writeTab(spreadsheetId, 'Exercises', applyWorkoutEditToValues(values, op.edit))
-      return
-    }
-    case 'workouts': {
-      const values = await readTab(spreadsheetId, 'Workouts')
-      await writeTab(spreadsheetId, 'Workouts', patchWorkoutValues(values, op.patches))
-      // A rename carries over to the workout's exercises and moves.
-      for (const p of op.patches.filter((x) => x.rename && x.rename !== x.name)) {
-        for (const tab of ['Exercises', 'Calendar'] as const) {
-          const v = await readTab(spreadsheetId, tab)
-          await writeTab(spreadsheetId, tab, renameWorkoutIn(v, p.name, p.rename!))
-        }
-      }
-      return
-    }
-    case 'deleteWorkout': {
-      const values = await readTab(spreadsheetId, 'Workouts')
-      await writeTab(spreadsheetId, 'Workouts', patchWorkoutValues(values, [{ name: op.name, remove: true }]))
-      const ex = await readTab(spreadsheetId, 'Exercises')
-      await writeTab(spreadsheetId, 'Exercises', replaceWorkoutRows(ex, op.name, []))
-      return
-    }
-    case 'calendar': {
-      await ensureTabs(spreadsheetId) // sheets created before the calendar existed have no Calendar tab
-      const values = await readTab(spreadsheetId, 'Calendar')
-      await writeTab(spreadsheetId, 'Calendar', patchCalendarValues(values, op.edit))
-      return
-    }
+    throw e
   }
+  await execute(spreadsheetId, steps)
 }
 
 let flushPromise: Promise<void> | null = null

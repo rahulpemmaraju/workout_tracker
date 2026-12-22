@@ -1,18 +1,22 @@
 // CLI commands. Each one is a function of (ctx, args) so tests can run them against a fake API.
+// Writes go through the same planner as the app (src/lib/edits.ts): planned against the sheet as it is
+// now, previewed with --dry-run, and the tabs they touch are backed up first.
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Cell, Progression, Snapshot, Workout } from '../src/lib/types'
-import {
-  formatDays, HEADERS, isoDate, LEGACY_PROGRAMS, parseDays, parseLifts, parsePlan, parseProgression, parseSnapshot,
-  parseWorkouts, patchCalendarValues, patchLiftValues, patchSettingsValues, patchWorkoutValues, renameLiftInPlan,
-  renameWorkoutIn, replaceWorkoutRows, str, TABS, type LiftPatch, type TabName, type WorkoutPatch,
-} from '../src/lib/sheetSchema'
-import { appendObjects as appendSheetObjects, ensureTabs, readTab, readTabs, replaceTab, sheetUrl } from '../src/lib/google/sheets'
+import type { Cell, Snapshot, Workout } from '../src/lib/types'
+import { findTab, norm, PROGRESSIONS_TAB, str, type Book } from '../src/lib/layout'
+import { parseBook } from '../src/lib/book'
+import { a1, applySteps, planOps, PlanError, type DesiredRow, type Op, type Step } from '../src/lib/edits'
+import { execute, readBook, restoreTab, sheetUrl } from '../src/lib/google/sheets'
 import { findLift, getWorkout, waveLength } from '../src/lib/plan'
-import { addDays, buildCalendar, nextPlanned, plannedOn, sundayOf, todayIso, waveLabel } from '../src/lib/calendar'
+import {
+  addDays, buildCalendar, nextOccurrenceOf, nextPlanned, pinsOf, plannedOn, scheduledAfter, sundayOf, todayIso, waveLabel,
+} from '../src/lib/calendar'
+import { nextOp } from '../src/lib/cells'
+import { formatDays, isoDate, parseDays } from '../src/lib/sheetSchema'
 import { summarizeExercise, summarizeSets } from '../src/lib/format'
-import { migrateLegacy } from '../src/lib/migrate'
-import { diffWorkout, validateWorkoutRows } from './planEdit'
+import { needsMigration, planMigration } from '../src/lib/migrate'
+import { parseLog, parsePrescription, parseProgressionRef, parseTemplateCell } from '../src/lib/notation'
 import { describeExercise, loadExercises, matchExercise, searchExercises, similarExercises } from '../src/lib/exercises'
 import { ensureDir } from './config'
 
@@ -27,18 +31,16 @@ export interface Ctx {
 
 export class UsageError extends Error {}
 
-const ALL_TABS = Object.values(TABS) as TabName[]
-const isTab = (t: string): t is TabName => (ALL_TABS as string[]).includes(t)
-const norm = (s: string) => s.trim().toLowerCase()
 const today = (ctx: Ctx) => ctx.today ?? todayIso()
 
-async function snapshot(ctx: Ctx): Promise<Snapshot> {
-  const tabs = await readTabs(ctx.spreadsheetId, [...ALL_TABS, LEGACY_PROGRAMS])
-  if (migrateLegacy(tabs)) {
-    throw new UsageError('This sheet still uses the old Programs format. Open the web app once to convert it, or run: migrate')
+async function load(ctx: Ctx): Promise<{ book: Book; s: Snapshot }> {
+  const book = await readBook(ctx.spreadsheetId)
+  if (needsMigration(book)) {
+    throw new UsageError('This sheet still uses the old one-row-per-set format. Run: migrate --dry-run, then migrate (or open the web app).')
   }
-  return parseSnapshot(tabs)
+  return { book, s: parseBook(book) }
 }
+const snapshot = async (ctx: Ctx) => (await load(ctx)).s
 
 function findWorkout(s: Snapshot, name: string): Workout {
   const w = s.workouts.find((x) => norm(x.name) === norm(name))
@@ -46,32 +48,71 @@ function findWorkout(s: Snapshot, name: string): Workout {
   return w
 }
 
-function toObjects(values: Cell[][]): Record<string, Cell>[] {
-  if (values.length === 0) return []
-  const header = values[0].map((h) => str(h))
-  return values
-    .slice(1)
-    .filter((r) => r.some((c) => str(c) !== ''))
-    .map((r) => Object.fromEntries(header.map((h, i) => [h, r[i] ?? ''])))
+/** Steps in words, with each cell's old value (for --dry-run). */
+export function describeSteps(book: Book, steps: Step[]): string[] {
+  const lines: string[] = []
+  let b = book
+  const title = (id: unknown) => b.tabs.find((t) => t.sheetId === id)?.title ?? `sheet ${id}`
+  for (const step of steps) {
+    if (step.kind === 'values') {
+      for (const w of step.writes) {
+        const old = str(findTab(b, w.tab)?.values[w.row]?.[w.col])
+        const now = str(w.value)
+        lines.push(`  ${w.tab}!${a1(w.row, w.col)}: ${old ? `"${old}" → ` : ''}${now ? `"${now}"` : '(cleared)'}`)
+      }
+    } else {
+      for (const r of step.requests) {
+        const [kind, body] = Object.entries(r)[0] as [string, Record<string, any>]
+        const range = body.range ?? body.source
+        if (kind === 'insertDimension') lines.push(`  ${title(range.sheetId)}: insert ${range.endIndex - range.startIndex} ${range.dimension === 'ROWS' ? 'row' : 'column'}(s) at ${range.dimension === 'ROWS' ? range.startIndex + 1 : a1(0, range.startIndex).replace('1', '')}`)
+        else if (kind === 'deleteDimension') lines.push(`  ${title(range.sheetId)}: delete ${range.dimension === 'ROWS' ? `row ${range.startIndex + 1}` : `column ${a1(0, range.startIndex).replace('1', '')}`}`)
+        else if (kind === 'moveDimension') lines.push(`  ${title(range.sheetId)}: move row ${range.startIndex + 1} to ${body.destinationIndex + 1}`)
+        else if (kind === 'addSheet') lines.push(`  add tab "${body.properties.title}"`)
+        else if (kind === 'deleteSheet') lines.push(`  delete tab "${title(body.sheetId)}"`)
+        else if (kind === 'updateSheetProperties' && body.properties.title) lines.push(`  rename tab "${title(body.properties.sheetId)}" → "${body.properties.title}"`)
+      }
+    }
+    b = applySteps(b, [step])
+  }
+  return lines
 }
 
-/** Back up the tab as it is now, then rewrite it (or just report, in dry-run mode). */
-async function rewrite(ctx: Ctx, tab: TabName, before: Cell[][], after: Cell[][], summary: string[]) {
+/** Plan ops against the sheet, then preview (dry run) or back up the touched tabs and send them. */
+async function apply(ctx: Ctx, ops: Op[], extra: string[] = []) {
+  const book = await readBook(ctx.spreadsheetId, 'FORMULA')
+  let d
+  try {
+    d = planOps(book, ops)
+  } catch (e) {
+    if (e instanceof PlanError) throw new UsageError(e.message)
+    throw e
+  }
+  return send(ctx, book, d.steps, [...d.summary, ...extra])
+}
+
+async function send(ctx: Ctx, book: Book, steps: Step[], summary: string[]) {
   for (const l of summary) ctx.out(l)
+  if (steps.length === 0) return ctx.out('(nothing to change)')
   if (ctx.dryRun) {
-    ctx.out('(dry run: nothing written)')
-    return
+    for (const l of describeSteps(book, steps)) ctx.out(l)
+    return ctx.out('(dry run: nothing written)')
+  }
+  const touched = new Set<string>()
+  for (const step of steps) {
+    if (step.kind === 'values') step.writes.forEach((w) => touched.add(w.tab))
+    else for (const r of step.requests) {
+      const body = Object.values(r)[0] as Record<string, any>
+      const id = body.range?.sheetId ?? body.source?.sheetId ?? body.sheetId ?? body.properties?.sheetId
+      const t = book.tabs.find((x) => x.sheetId === id)
+      if (t) touched.add(t.title)
+    }
   }
   ensureDir(ctx.backupDir)
-  const file = join(ctx.backupDir, `${new Date().toISOString().replace(/[:.]/g, '-')}-${tab}.json`)
-  writeFileSync(file, JSON.stringify({ tab, spreadsheetId: ctx.spreadsheetId, values: before }, null, 1))
-  await replaceTab(ctx.spreadsheetId, tab, after)
-  ctx.out(`Saved ${tab}. Backup: ${file}`)
-}
-
-async function appendObjects(ctx: Ctx, tab: TabName, objects: Record<string, Cell>[]) {
-  if (ctx.dryRun) return
-  await appendSheetObjects(ctx.spreadsheetId, tab, objects)
+  const file = join(ctx.backupDir, `${new Date().toISOString().replace(/[:.]/g, '-')}.json`)
+  const tabs = book.tabs.filter((t) => touched.has(t.title))
+  writeFileSync(file, JSON.stringify({ spreadsheetId: ctx.spreadsheetId, tabs }, null, 1))
+  await execute(ctx.spreadsheetId, steps)
+  ctx.out(`Saved.${tabs.length ? ` Backup of ${tabs.map((t) => t.title).join(', ')}: ${file}` : ''}`)
 }
 
 const describeSchedule = (w: Workout) =>
@@ -82,25 +123,27 @@ const describeSchedule = (w: Workout) =>
 export async function status(ctx: Ctx) {
   const s = await snapshot(ctx)
   const t = today(ctx)
-  const cal = buildCalendar(s, t, t, addDays(t, 56))
-  const nextDate = (name: string) =>
-    [...cal.entries()].sort(([a], [b]) => a.localeCompare(b)).find(([, es]) => es.some((e) => e.kind === 'planned' && norm(e.occ.workout) === norm(name)))?.[0] ?? null
   ctx.out(
     JSON.stringify(
       {
         sheet: sheetUrl(ctx.spreadsheetId),
         settings: s.settings,
-        workouts: s.workouts.map((w) => ({
-          name: w.name,
-          schedule: describeSchedule(w),
-          active: w.active,
-          wave: waveLength(s.plan, w.name) > 1 ? `week ${w.week} of ${waveLength(s.plan, w.name)}, cycle ${w.cycle}` : 'no wave',
-          next: w.active ? nextDate(w.name) : null,
-          exercises: [...new Set(s.plan.filter((r) => r.workout === w.name).map((r) => r.lift))],
-        })),
+        workouts: s.workouts.map((w) => {
+          const length = waveLength(s.plan, w.name)
+          return {
+            name: w.name,
+            schedule: describeSchedule(w),
+            active: w.active,
+            wave: length > 1 ? `next: week ${w.week} of ${length}, cycle ${w.cycle}` : 'no wave',
+            next: w.active ? nextOccurrenceOf(s, w.name, t)?.occ.date ?? null : null,
+            nextColumn: w.nextDate === undefined ? 'none' : w.nextDate ?? 'undated',
+            exercises: s.rows.filter((r) => r.workout === w.name && r.planned).map((r) => r.name),
+            loggedSessions: s.sessions.filter((x) => x.workout === w.name).length,
+          }
+        }),
         lifts: s.lifts,
-        pins: s.pins,
-        loggedSessions: s.sessions.length,
+        progressions: s.templates.map((x) => ({ name: x.name, weeks: x.weeks.length, increment: x.increment })),
+        moves: pinsOf(s, t),
         lastSession: s.sessions.at(-1) ? { ...s.sessions.at(-1), sets: s.sessions.at(-1)!.sets.length } : null,
         warnings: s.warnings,
       },
@@ -110,17 +153,19 @@ export async function status(ctx: Ctx) {
   )
 }
 
-export async function dump(ctx: Ctx, args: { tab?: string; workout?: string; lift?: string; last?: number }) {
-  const tab = args.tab ?? ''
-  if (!isTab(tab)) throw new UsageError(`dump <tab>: tab must be one of ${ALL_TABS.join(', ')}`)
-  let rows = toObjects(await readTab(ctx.spreadsheetId, tab))
-  if (args.workout) rows = rows.filter((r) => norm(str(r.workout)) === norm(args.workout!))
-  if (args.lift) rows = rows.filter((r) => norm(str(r.lift)) === norm(args.lift!))
-  if (args.last) rows = rows.slice(-args.last)
-  ctx.out('[\n' + rows.map((r) => '  ' + JSON.stringify(r)).join(',\n') + '\n]')
+/** A tab as text, one line per row with its row number. */
+export async function dump(ctx: Ctx, args: { tab?: string }) {
+  const book = await readBook(ctx.spreadsheetId, 'FORMULA')
+  const t = args.tab ? findTab(book, args.tab) : undefined
+  if (!t) throw new UsageError(`dump <tab>: tabs are ${book.tabs.map((x) => `"${x.title}"`).join(', ')}`)
+  t.values.forEach((r, i) => {
+    const cells = r.map((c) => str(c))
+    while (cells.length && !cells[cells.length - 1]) cells.pop()
+    if (cells.length) ctx.out(`${String(i + 1).padStart(3)}: ${cells.join(' | ')}`)
+  })
 }
 
-/** A workout with computed weights (default: today's, else the next one; at its current week). */
+/** A workout with computed weights (default: today's, else the next one; at its next week). */
 export async function workout(ctx: Ctx, args: { name?: string; week?: number }) {
   const s = await snapshot(ctx)
   const t = today(ctx)
@@ -136,7 +181,7 @@ export async function workout(ctx: Ctx, args: { name?: string; week?: number }) 
   ctx.out(`${w.name}${wave ? ` · ${wave}` : ''} (${s.settings.unit})`)
   for (const ex of exercises) {
     const base = ex.tmLift ? findLift(s.lifts, ex.tmLift) : undefined
-    const basis = base ? ` [${base.progression === 'reps' ? 'top set' : 'TM'} ${base.trainingMax ?? '?'}]` : ''
+    const basis = base ? ` [${base.progression === 'cycle' ? 'TM' : base.progression === 'reps' ? 'top set' : 'max'} ${base.trainingMax ?? '?'}]` : ''
     ctx.out(`  ${ex.lift}${basis}: ${summarizeExercise(ex)}${ex.warning ? `  ⚠ ${ex.warning}` : ''}`)
   }
 }
@@ -176,8 +221,8 @@ export async function history(ctx: Ctx, args: { lift?: string; last?: number }) 
 
 // ---------- write ----------
 
-function scheduleArgs(args: { days?: string; every?: number; start?: string; active?: string }): Omit<WorkoutPatch, 'name'> {
-  const p: Omit<WorkoutPatch, 'name'> = {}
+function scheduleArgs(args: { days?: string; every?: number; start?: string; active?: string }) {
+  const p: { days?: number[]; every?: number; start?: string; active?: boolean } = {}
   if (args.days !== undefined) {
     if (['none', ''].includes(args.days.trim().toLowerCase())) p.days = []
     else {
@@ -202,120 +247,128 @@ function scheduleArgs(args: { days?: string; every?: number; start?: string; act
   return p
 }
 
-/** Create or replace a workout's exercises (and optionally its schedule). */
+const ROW_KEYS = new Set(['exercise', 'sets', 'progression', 'max', 'notes'])
+
+/** Check put-workout rows: [{exercise, sets?, progression?, max?, notes?}]. */
+export function validateRows(input: unknown, s: Snapshot): { rows: DesiredRow[]; errors: string[]; warnings: string[] } {
+  const errors: string[] = []
+  const warnings: string[] = []
+  if (!Array.isArray(input)) return { rows: [], errors: ['Rows must be a JSON array of {exercise, sets, progression, max, notes}.'], warnings }
+  const rows: DesiredRow[] = []
+  input.forEach((raw, i) => {
+    const at = `Row ${i + 1}`
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return errors.push(`${at}: not an object.`)
+    const r = raw as Record<string, unknown>
+    for (const k of Object.keys(r)) if (!ROW_KEYS.has(k)) errors.push(`${at}: unknown key "${k}" (use ${[...ROW_KEYS].join(', ')}).`)
+    const name = str(r.exercise as Cell)
+    if (!name) return errors.push(`${at}: exercise is required.`)
+    const sets = str(r.sets as Cell)
+    const prog = str(r.progression as Cell)
+    const p = parsePrescription(sets)
+    const ref = parseProgressionRef(prog)
+    const template = ref.template ? s.templates.find((t) => norm(t.name) === norm(ref.template)) : undefined
+    if (p.bad.length && !(template && norm(sets) === norm(template.name))) errors.push(`${at} (${name}): sets "${p.bad.join(', ')}" not understood (e.g. 3x8, 1x5, 3x8 @135, 5x10 @50%).`)
+    if (ref.template && !template) errors.push(`${at} (${name}): no progression "${ref.template}" in the Progressions tab (${s.templates.map((t) => t.name).join(', ') || 'none yet: add one with put-progression'}).`)
+    if (!sets && !prog) warnings.push(`${at} (${name}): no sets or progression, so it's a log-only row (not planned).`)
+    const max = r.max
+    if (max != null && max !== '' && typeof max !== 'number') errors.push(`${at} (${name}): max must be a number.`)
+    if ((template || ref.increment != null) && (max == null || max === '')) {
+      const known = s.lifts.find((l) => norm(l.lift) === norm(name))?.trainingMax
+      warnings.push(`${at} (${name}): ${template ? template.name : `+${ref.increment}`} needs a max${known != null ? ` (it's ${known} elsewhere)` : ''}.`)
+    }
+    rows.push({ src: null, name, sets, progression: prog, max: max === undefined ? '' : (max as number | string | null), notes: str(r.notes as Cell) })
+  })
+  return { rows, errors, warnings }
+}
+
+/** Create a workout, or set its planned exercises (columns A–E) to these rows, in this order. */
 export async function putWorkout(ctx: Ctx, args: { name?: string; rows: unknown; days?: string; every?: number; start?: string }) {
-  if (!args.name) throw new UsageError('put-workout <name> --file rows.json [--days mon,thu] [--every N]')
-  const [planValues, liftValues, workoutValues] = await Promise.all([
-    readTab(ctx.spreadsheetId, 'Exercises'),
-    readTab(ctx.spreadsheetId, 'Lifts'),
-    readTab(ctx.spreadsheetId, 'Workouts'),
-  ])
-  const existing = parseWorkouts(workoutValues, []).find((w) => norm(w.name) === norm(args.name!))
-  const name = existing?.name ?? args.name
-  const lifts = parseLifts(liftValues, [])
-  const extra = (planValues[0] ?? []).map((h) => str(h)).filter((h) => h && !HEADERS.Exercises.includes(h.toLowerCase()))
-  const v = validateWorkoutRows(name, args.rows, lifts, extra)
+  if (!args.name) throw new UsageError('put-workout <name> --file rows.json [--days mon,thu] [--every N] [--start YYYY-MM-DD]')
+  const s = await snapshot(ctx)
+  const v = validateRows(args.rows, s)
   if (v.errors.length) throw new UsageError(`Not written, fix these first:\n- ${v.errors.join('\n- ')}`)
+  const existing = s.workouts.find((w) => norm(w.name) === norm(args.name!))
   const sched = scheduleArgs(args)
-  const before = parsePlan(planValues, [])
-  const after = replaceWorkoutRows(planValues, name, args.rows as Record<string, Cell>[])
-  const afterRows = parsePlan(after, [])
-  const diff = diffWorkout(before, afterRows, name)
-  const length = waveLength(afterRows, name)
-  const summary = [
-    `${existing ? 'Update' : 'New workout'} "${name}": ${v.rows.length} rows${length > 1 ? `, a ${length}-week wave` : ''}.`,
-    ...(diff.length ? diff : ['(exercises unchanged)']),
-    ...v.warnings.map((w) => `⚠ ${w}`),
-  ]
-  if (diff.length) await rewrite(ctx, 'Exercises', planValues, after, summary)
-  else summary.forEach((l) => ctx.out(l))
-  if (!existing || Object.keys(sched).length) {
-    const patch: WorkoutPatch = { name, ...sched }
-    if (!existing && patch.days === undefined) ctx.out(`⚠ ${name} has no days yet, so it won't be scheduled. Add: schedule "${name}" --days mon`)
-    if (existing && existing.week > length) patch.week = 1
-    await rewrite(ctx, 'Workouts', workoutValues, patchWorkoutValues(workoutValues, [patch]), [
-      existing ? `Schedule ${name}: ${describeSchedule({ ...existing, ...patch } as Workout)}` : `Add ${name} to Workouts.`,
-    ])
+  if (sched.every && sched.every > 1 && !existing?.start && sched.start === undefined) sched.start = sundayOf(today(ctx))
+  const warnings = v.warnings.map((w) => `⚠ ${w}`)
+  if (!existing) {
+    if (sched.days === undefined) warnings.push(`⚠ ${args.name} has no days yet, so it won't be scheduled. Add: schedule "${args.name}" --days mon`)
+    return apply(ctx, [{ type: 'addWorkout', name: args.name, ...sched, rows: v.rows }], warnings)
   }
+  // Match rows to the sheet's by name (the k-th row of a name to the k-th one), so history stays put.
+  const sheet = s.rows.filter((r) => r.workout === existing.name)
+  const used = new Set<string>()
+  const rows = v.rows.map((r) => {
+    const own = sheet.find((x) => norm(x.name) === norm(r.name) && !used.has(x.key))
+    if (own) used.add(own.key)
+    return { ...r, src: own?.key ?? null }
+  })
+  const ops: Op[] = [{ type: 'saveWorkout', workout: existing.name, rows }]
+  if (Object.keys(sched).length) ops.push({ type: 'schedule', workout: existing.name, ...sched })
+  return apply(ctx, ops, warnings)
 }
 
 export async function deleteWorkout(ctx: Ctx, args: { name?: string }) {
   if (!args.name) throw new UsageError('delete-workout <name>')
-  const [workoutValues, planValues] = await Promise.all([readTab(ctx.spreadsheetId, 'Workouts'), readTab(ctx.spreadsheetId, 'Exercises')])
-  const w = parseWorkouts(workoutValues, []).find((x) => norm(x.name) === norm(args.name!))
-  const rows = parsePlan(planValues, []).filter((r) => norm(r.workout) === norm(args.name!))
-  if (!w && rows.length === 0) throw new UsageError(`No workout named "${args.name}".`)
-  const name = w?.name ?? args.name
-  await rewrite(ctx, 'Exercises', planValues, replaceWorkoutRows(planValues, name, []), [`Delete ${name}'s exercises (${rows.length} rows).`])
-  if (w) await rewrite(ctx, 'Workouts', workoutValues, patchWorkoutValues(workoutValues, [{ name, remove: true }]), [`Remove ${name} from Workouts.`])
-}
-
-/** Change a workout's schedule, on/off, place in its wave, or name. */
-export async function schedule(
-  ctx: Ctx,
-  args: { name?: string; days?: string; every?: number; start?: string; active?: string; week?: number; cycle?: number; rename?: string },
-) {
-  if (!args.name) throw new UsageError('schedule <workout> [--days mon,thu] [--every N] [--start YYYY-MM-DD] [--active true|false] [--week N] [--cycle N] [--rename NEW]')
   const s = await snapshot(ctx)
   const w = findWorkout(s, args.name)
-  const patch: WorkoutPatch = { name: w.name, ...scheduleArgs(args) }
-  const length = waveLength(s.plan, w.name)
-  if (args.week !== undefined) {
-    if (!Number.isInteger(args.week) || args.week < 1 || args.week > length) throw new UsageError(`--week must be 1..${length}`)
-    patch.week = args.week
-  }
-  if (args.cycle !== undefined) patch.cycle = args.cycle
-  if (patch.every && patch.every > 1 && !w.start && patch.start === undefined) patch.start = sundayOf(today(ctx))
-  if (args.rename) {
-    if (s.workouts.some((x) => x !== w && norm(x.name) === norm(args.rename!))) throw new UsageError(`There's already a workout "${args.rename}".`)
-    patch.rename = args.rename
-  }
-  if (Object.keys(patch).length === 1) throw new UsageError('schedule: nothing to change')
-  const values = await readTab(ctx.spreadsheetId, 'Workouts')
-  const next = { ...w, ...patch, name: patch.rename ?? w.name } as Workout
-  await rewrite(ctx, 'Workouts', values, patchWorkoutValues(values, [patch]), [
-    `${w.name}${patch.rename ? ` → ${patch.rename}` : ''}: ${describeSchedule(next)}${next.active ? '' : ' (off)'}` +
-      (length > 1 ? `, next week ${next.week} of ${length}, cycle ${next.cycle}` : ''),
-  ])
-  if (patch.rename) {
-    for (const tab of ['Exercises', 'Calendar'] as const) {
-      const v = await readTab(ctx.spreadsheetId, tab)
-      const r = renameWorkoutIn(v, w.name, patch.rename)
-      if (JSON.stringify(r) !== JSON.stringify(v)) await rewrite(ctx, tab, v, r, [`Rename ${w.name} in ${tab}.`])
-    }
-  }
+  return apply(ctx, [{ type: 'deleteWorkout', name: w.name }])
 }
 
-export async function setLift(
+/** Change a workout's schedule, on/off, next wave week, or name. */
+export async function schedule(
   ctx: Ctx,
-  args: { lift?: string; tm?: number; inc?: number; progression?: string; reason?: string },
+  args: { name?: string; days?: string; every?: number; start?: string; active?: string; week?: number; rename?: string },
 ) {
-  if (!args.lift) throw new UsageError('set-lift <lift> [--tm N] [--inc N] [--progression cycle|reps] [--reason TEXT]')
-  if (args.tm === undefined && args.inc === undefined && args.progression === undefined) {
-    throw new UsageError('set-lift: give at least one of --tm, --inc, --progression')
+  if (!args.name) throw new UsageError('schedule <workout> [--days mon,thu] [--every N] [--start YYYY-MM-DD] [--active true|false] [--week N] [--rename NEW]')
+  const s = await snapshot(ctx)
+  const w = findWorkout(s, args.name)
+  const sched = scheduleArgs(args)
+  if (sched.every && sched.every > 1 && !w.start && sched.start === undefined) sched.start = sundayOf(today(ctx))
+  const ops: Op[] = []
+  let name = w.name
+  if (args.rename) {
+    if (s.workouts.some((x) => x !== w && norm(x.name) === norm(args.rename!))) throw new UsageError(`There's already a workout "${args.rename}".`)
+    ops.push({ type: 'renameWorkout', from: w.name, to: args.rename })
+    name = args.rename
   }
-  const values = await readTab(ctx.spreadsheetId, 'Lifts')
-  const lifts = parseLifts(values, [])
-  const cur = findLift(lifts, args.lift)
-  const warnings: string[] = []
-  let progression: Progression | undefined
+  if (Object.keys(sched).length) ops.push({ type: 'schedule', workout: name, ...sched })
+  if (args.week !== undefined) {
+    const length = waveLength(s.plan, w.name)
+    if (!Number.isInteger(args.week) || args.week < 1 || args.week > length) throw new UsageError(`--week must be 1..${length}`)
+    const date = w.nextDate ?? nextOccurrenceOf(s, w.name, today(ctx))?.occ.date ?? null
+    ops.push({ ...nextOp(s, w.name, args.week, { date }), workout: name } as Op)
+  }
+  if (ops.length === 0) throw new UsageError('schedule: nothing to change')
+  return apply(ctx, ops)
+}
+
+/** Set a lift's Max and/or Progression (in every workout, or one). */
+export async function setLift(ctx: Ctx, args: { lift?: string; max?: number; progression?: string; workout?: string }) {
+  if (!args.lift) throw new UsageError('set-lift <lift> [--max N] [--progression "5/3/1" | "+5" | none] [--workout X]')
+  if (args.max === undefined && args.progression === undefined) throw new UsageError('set-lift: give --max and/or --progression')
+  const s = await snapshot(ctx)
+  const ops: Op[] = []
+  if (args.max !== undefined) ops.push({ type: 'setMax', lift: args.lift, value: args.max, ...(args.workout ? { workout: findWorkout(s, args.workout).name } : {}) })
   if (args.progression !== undefined) {
-    progression = parseProgression(args.progression, 'progression', warnings)
-    if (warnings.length) throw new UsageError(warnings[0])
+    const prog = ['none', '-'].includes(args.progression.trim().toLowerCase()) ? '' : args.progression.trim()
+    const ref = parseProgressionRef(prog)
+    if (ref.template && !s.templates.some((t) => norm(t.name) === norm(ref.template))) {
+      throw new UsageError(`No progression "${ref.template}" in the Progressions tab (${s.templates.map((t) => t.name).join(', ') || 'none'}).`)
+    }
+    const workouts = args.workout ? [findWorkout(s, args.workout).name] : s.workouts.map((w) => w.name)
+    for (const wn of workouts) {
+      const rows = s.rows.filter((r) => r.workout === wn && r.planned)
+      if (!rows.some((r) => norm(r.name) === norm(args.lift!))) continue
+      ops.push({
+        type: 'saveWorkout',
+        workout: wn,
+        rows: rows.map((r) => ({ src: r.key, name: r.name, ...(norm(r.name) === norm(args.lift!) ? { progression: prog } : {}) })),
+      })
+    }
+    if (!ops.some((o) => o.type === 'saveWorkout')) throw new UsageError(`"${args.lift}" isn't planned in ${args.workout ?? 'any workout'}.`)
   }
-  const patch: LiftPatch = { lift: cur?.lift ?? args.lift, trainingMax: args.tm, increment: args.inc, progression }
-  const after = patchLiftValues(values, [patch])
-  const changes = [
-    args.tm !== undefined && `weight ${cur?.trainingMax ?? '—'} → ${args.tm}`,
-    args.inc !== undefined && `increment ${cur?.increment ?? '—'} → ${args.inc}`,
-    progression !== undefined && `progression ${cur?.progression ?? '—'} → ${progression}`,
-  ].filter(Boolean)
-  await rewrite(ctx, 'Lifts', values, after, [`${cur ? 'Update' : 'Add'} ${patch.lift}: ${changes.join(', ')}`])
-  if (args.tm !== undefined && args.tm !== cur?.trainingMax) {
-    await appendObjects(ctx, 'TMHistory', [
-      { date: today(ctx), lift: patch.lift, old_tm: cur?.trainingMax ?? '', new_tm: args.tm, reason: args.reason ?? 'cli' },
-    ])
-  }
+  return apply(ctx, ops)
 }
 
 const SETTING_KEYS = ['unit', 'round_to', 'bar_weight', 'plates']
@@ -329,9 +382,6 @@ export async function set(ctx: Ctx, args: { pairs: string[] }) {
     if (!m) throw new UsageError(`Expected key=value, got "${p}"`)
     const key = m[1].toLowerCase()
     let value: string | number = m[2].replace(/^(['"])(.*)\1$/, '$2')
-    if (['schedule', 'active_program', 'week', 'day', 'cycle'].includes(key)) {
-      throw new UsageError(`"${key}" is per workout now: schedule "<workout>" --days mon,thu / --week N`)
-    }
     if (!SETTING_KEYS.includes(key)) throw new UsageError(`Unknown setting "${key}". Keys: ${SETTING_KEYS.join(', ')}`)
     if (NUMERIC.has(key)) {
       const n = Number(value)
@@ -341,144 +391,92 @@ export async function set(ctx: Ctx, args: { pairs: string[] }) {
     if (key === 'unit' && value !== 'lb' && value !== 'kg') throw new UsageError('unit must be lb or kg')
     patch[key] = value
   }
-  const values = await readTab(ctx.spreadsheetId, 'Settings')
-  const old = new Map(values.slice(1).map((r) => [str(r[0]).toLowerCase(), r[1]]))
-  await rewrite(
-    ctx,
-    'Settings',
-    values,
-    patchSettingsValues(values, patch),
-    Object.entries(patch).map(([k, v]) => `${k}: ${str(old.get(k)) || '—'} → ${v}`),
-  )
+  return apply(ctx, [{ type: 'settings', patch }])
+}
+
+/** Add or replace a wave in the Progressions tab: {labels?, weeks: [["65% x5", ...], ...], increment?}. */
+export async function putProgression(ctx: Ctx, args: { name?: string; wave: unknown }) {
+  if (!args.name) throw new UsageError('put-progression <name> --file wave.json   ({"weeks": [["65% x5","75% x5","85% x5+"], ...], "increment": 10})')
+  const w = args.wave as { labels?: unknown; weeks?: unknown; increment?: unknown }
+  const errors: string[] = []
+  if (!w || typeof w !== 'object' || !Array.isArray(w.weeks) || w.weeks.length === 0) throw new UsageError('wave needs "weeks": an array of weeks, each an array of set cells like "65% x5".')
+  const weeks = (w.weeks as unknown[]).map((wk, i) => {
+    if (!Array.isArray(wk)) {
+      errors.push(`week ${i + 1}: not an array`)
+      return []
+    }
+    return wk.map((c) => {
+      const text = str(c as Cell)
+      if (!parseTemplateCell(text)) errors.push(`week ${i + 1}: "${text}" not understood (e.g. 65% x5, 85% x5+, 50% x10 x5)`)
+      return text
+    })
+  })
+  const labels = Array.isArray(w.labels) ? (w.labels as unknown[]).map((l) => str(l as Cell)) : weeks.map((_, i) => `Week ${i + 1}`)
+  if (labels.length !== weeks.length) errors.push(`${labels.length} labels for ${weeks.length} weeks`)
+  if (w.increment != null && typeof w.increment !== 'number') errors.push('increment must be a number')
+  if (errors.length) throw new UsageError(`Not written:\n- ${errors.join('\n- ')}`)
+  return apply(ctx, [{ type: 'progression', name: args.name, labels, weeks, increment: (w.increment as number | undefined) ?? null }])
 }
 
 const isDate = (d?: string) => !!d && /^\d{4}-\d{2}-\d{2}$/.test(d)
 
-/** Move one scheduled occurrence (by the date it's scheduled on) to another date; '' skips it. */
-export async function move(ctx: Ctx, args: { name?: string; from?: string; to?: string; note?: string }) {
+/** Move the workout's next session (its "(next)" column) to another date; '' skips to the one after. */
+export async function move(ctx: Ctx, args: { name?: string; from?: string; to?: string }) {
   if (!args.name || !isDate(args.from) || (args.to !== '' && !isDate(args.to))) {
-    throw new UsageError('move <workout> <scheduled YYYY-MM-DD> <new YYYY-MM-DD>   (or: skip <workout> <YYYY-MM-DD>)')
+    throw new UsageError('move <workout> <its next date, YYYY-MM-DD> <new YYYY-MM-DD>   (or: skip <workout> <YYYY-MM-DD>)')
   }
   const s = await snapshot(ctx)
   const w = findWorkout(s, args.name)
-  const occ = buildCalendar(s, today(ctx), args.from!, args.from!).get(args.from!)?.find(
-    (e) => (e.kind === 'planned' || e.kind === 'missed') && norm(e.occ.workout) === norm(w.name),
-  )
-  const from = occ && 'occ' in occ ? occ.occ.from : args.from!
-  if (!occ && !s.pins.some((p) => norm(p.workout) === norm(w.name) && p.from === args.from)) {
-    throw new UsageError(`${w.name} isn't scheduled on ${args.from}. See: calendar`)
-  }
-  if (!ctx.dryRun) await ensureTabs(ctx.spreadsheetId)
-  const values = await readTab(ctx.spreadsheetId, 'Calendar')
-  await rewrite(ctx, 'Calendar', values, patchCalendarValues(values, { pin: { workout: w.name, from, date: args.to ?? '', note: args.note ?? '' } }), [
-    args.to ? `Move ${w.name} from ${from} to ${args.to}.` : `Skip ${w.name} on ${from}.`,
-  ])
+  const next = nextOccurrenceOf(s, w.name, today(ctx))
+  if (!next) throw new UsageError(`${w.name} has nothing coming up. See: calendar`)
+  if (next.occ.date !== args.from) throw new UsageError(`Only ${w.name}'s next session can be moved, and that's on ${next.occ.date}.`)
+  const date = args.to || scheduledAfter(s, w.name, next.occ.from)
+  return apply(ctx, [nextOp(s, w.name, w.week, { date })], [args.to ? `Move ${w.name} from ${args.from} to ${args.to}.` : `Skip ${w.name} on ${args.from} (next: ${date ?? 'no date'}).`])
 }
 
-export async function unmove(ctx: Ctx, args: { name?: string; from?: string }) {
-  if (!args.name || !isDate(args.from)) throw new UsageError('unmove <workout> <the date it was scheduled, YYYY-MM-DD>')
-  const values = await readTab(ctx.spreadsheetId, 'Calendar')
-  await rewrite(ctx, 'Calendar', values, patchCalendarValues(values, { unpin: { workout: args.name, from: args.from! } }), [
-    `Put ${args.name} back on ${args.from}.`,
-  ])
+/** Undo a move or skip: the next session goes back to its scheduled date. */
+export async function unmove(ctx: Ctx, args: { name?: string }) {
+  if (!args.name) throw new UsageError('unmove <workout>')
+  const s = await snapshot(ctx)
+  const w = findWorkout(s, args.name)
+  const pins = pinsOf(s, today(ctx)).filter((p) => norm(p.workout) === norm(w.name) && p.from !== p.date)
+  if (pins.length === 0) throw new UsageError(`${w.name} isn't moved.`)
+  const from = pins.map((p) => p.from).sort()[0]
+  return apply(ctx, [nextOp(s, w.name, w.week, { date: from })], [`Put ${w.name} back on ${from}.`])
 }
-
-const LOG_SET_KEYS = new Set(['lift', 'weight', 'reps', 'target_weight', 'target_reps', 'amrap', 'notes'])
 
 /**
- * Append a past session to the Log, in the same row format the app writes when a workout is finished.
- * Sets: [{lift, weight, reps, target_weight?, target_reps?, amrap?, notes?}], in the order done.
- * Leave target_weight out for hand-entered sets (accessories, back-offs) so they pre-fill next time.
- * Doesn't move the workout's wave position or change any weights.
+ * Log a past session in its own date column (in date order): {"Back Squat": "W1 140x5, 165x5, 185x8",
+ * "Leg Curl": "70x12,12,11"}. Exercises without a row get one. Doesn't change Maxes.
  */
-export async function logSession(
-  ctx: Ctx,
-  args: { name?: string; date?: string; cycle?: number; week?: number; note?: string; sets: unknown },
-) {
-  const usage = 'log-session <workout> --date YYYY-MM-DD [--week N] [--cycle N] [--note TEXT] --file sets.json'
+export async function logSession(ctx: Ctx, args: { name?: string; date?: string; note?: string; cells: unknown }) {
+  const usage = 'log-session <workout> --date YYYY-MM-DD [--note TEXT] --file cells.json   ({"Back Squat": "W1 140x5, 165x5, 185x8", ...})'
   if (!args.name || !isDate(args.date)) throw new UsageError(usage)
   if (args.date! > today(ctx)) throw new UsageError(`log-session: ${args.date} is in the future`)
-  if (!Array.isArray(args.sets) || args.sets.length === 0) throw new UsageError(`log-session: sets must be a non-empty JSON array. ${usage}`)
+  const c = args.cells
+  if (!c || typeof c !== 'object' || Array.isArray(c) || Object.keys(c).length === 0) throw new UsageError(`log-session: cells must be a JSON object of exercise -> sets. ${usage}`)
   const s = await snapshot(ctx)
   const w = findWorkout(s, args.name)
-  if (s.sessions.some((x) => norm(x.workout) === norm(w.name) && x.date === args.date)) {
-    throw new UsageError(`${w.name} is already logged on ${args.date}. See: history <lift>`)
-  }
-  const wave = waveLength(s.plan, w.name)
-  const week = args.week ?? (wave > 1 ? undefined : w.week)
-  if (week === undefined) throw new UsageError(`${w.name} has a ${wave}-week wave: pass --week (1..${wave})`)
-  if (wave > 1 && (!Number.isInteger(week) || week < 1 || week > wave)) throw new UsageError(`--week must be 1..${wave}`)
-  const cycle = args.cycle ?? w.cycle
-
+  if (s.sessions.some((x) => x.workout === w.name && x.date === args.date)) throw new UsageError(`${w.name} is already logged on ${args.date}. See: history <lift>`)
   const errors: string[] = []
-  const setNo = new Map<string, number>()
-  const timestamp = new Date().toISOString()
-  const id = crypto.randomUUID()
-  const rows = (args.sets as Record<string, unknown>[]).map((r, i) => {
-    const at = `set ${i + 1}`
-    if (typeof r !== 'object' || r == null || Array.isArray(r)) {
-      errors.push(`${at}: not an object`)
-      return {}
-    }
-    for (const k of Object.keys(r)) if (!LOG_SET_KEYS.has(k)) errors.push(`${at}: unknown key "${k}"`)
-    const lift = str(r.lift as Cell)
-    const numOrBlank = (k: string) => {
-      const v = r[k]
-      if (v == null || v === '') return ''
-      if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) errors.push(`${at}: ${k} must be a number`)
-      return v as number
-    }
-    const weight = numOrBlank('weight')
-    const reps = numOrBlank('reps')
-    if (!lift) errors.push(`${at}: lift is required`)
-    if (reps === '') errors.push(`${at}: reps is required`)
-    const n = (setNo.get(norm(lift)) ?? 0) + 1
-    setNo.set(norm(lift), n)
-    const amrap = r.amrap === true || /\+$/.test(str(r.target_reps as Cell))
-    const notes = [i === 0 ? args.note ?? '' : '', str(r.notes as Cell)].filter(Boolean).join(' · ')
-    return {
-      timestamp,
-      date: args.date!,
-      session_id: id,
-      workout: w.name,
-      cycle,
-      week,
-      lift: findLift(s.lifts, lift)?.lift ?? lift,
-      set_no: n,
-      target_weight: numOrBlank('target_weight'),
-      target_reps: str(r.target_reps as Cell) || (reps === '' ? '' : String(reps)),
-      actual_weight: weight,
-      actual_reps: reps,
-      amrap: amrap ? 'TRUE' : '',
-      notes,
-    } satisfies Record<string, Cell>
+  const rows = s.rows.filter((r) => r.workout === w.name)
+  const cells = Object.entries(c as Record<string, unknown>).map(([name, v]) => {
+    const text = str(v as Cell)
+    const p = parseLog(text)
+    if (p.bad.length || p.sets.length === 0) errors.push(`${name}: "${text}" not understood (e.g. 225x5, 205x8x3, 70x12,12,11, BWx8)`)
+    const own = rows.find((r) => norm(r.name) === norm(name))
+    return { src: own?.key ?? null, name: own?.name ?? name, text }
   })
-  if (errors.length) throw new UsageError(`log-session: invalid sets:\n  ${errors.join('\n  ')}`)
-
-  const byLift = new Map<string, { weight: number | null; reps: number | null }[]>()
-  for (const r of rows as { lift: string; actual_weight: number | ''; actual_reps: number | '' }[]) {
-    if (!byLift.has(r.lift)) byLift.set(r.lift, [])
-    byLift.get(r.lift)!.push({ weight: r.actual_weight === '' ? null : r.actual_weight, reps: r.actual_reps === '' ? null : r.actual_reps })
-  }
-  ctx.out(`Log ${w.name} on ${args.date}${wave > 1 ? ` (week ${week}/${wave} · cycle ${cycle})` : ''}: ${rows.length} sets.`)
-  for (const [lift, sets] of byLift) ctx.out(`  ${lift}: ${summarizeSets(sets)}`)
-  if (ctx.dryRun) {
-    ctx.out('(dry run: nothing written)')
-    return
-  }
-  await ensureTabs(ctx.spreadsheetId)
-  await appendObjects(ctx, 'Log', rows)
-  ctx.out('Appended to Log.')
+  if (errors.length) throw new UsageError(`log-session: not written:\n  ${errors.join('\n  ')}`)
+  return apply(ctx, [{ type: 'log', workout: w.name, date: args.date!, cells, notes: args.note }])
 }
 
-/** Convert an old-format sheet (Programs tab) into Workouts + Exercises, like the app does. */
+/** Convert an old-format sheet (Workouts/Exercises/Log tabs) to one tab per workout, like the app does. */
 export async function migrate(ctx: Ctx) {
-  const tabs = await readTabs(ctx.spreadsheetId, [...ALL_TABS, LEGACY_PROGRAMS])
-  const m = migrateLegacy(tabs)
-  if (!m) return ctx.out('Nothing to convert.')
-  if (!ctx.dryRun) await ensureTabs(ctx.spreadsheetId)
-  await rewrite(ctx, 'Workouts', tabs.Workouts ?? [], m.Workouts, [m.summary])
-  await rewrite(ctx, 'Exercises', tabs.Exercises ?? [], m.Exercises, [])
+  const book = await readBook(ctx.spreadsheetId, 'FORMULA')
+  if (!needsMigration(book)) return ctx.out('Nothing to convert.')
+  const m = planMigration(book, today(ctx))
+  return send(ctx, book, m.draft.steps, [m.summary])
 }
 
 export function backups(ctx: Ctx) {
@@ -487,13 +485,21 @@ export function backups(ctx: Ctx) {
   for (const f of files) ctx.out(join(ctx.backupDir, f))
 }
 
-export async function restore(ctx: Ctx, args: { file?: string }) {
-  if (!args.file) throw new UsageError('restore <backup-file>')
-  const b = JSON.parse(readFileSync(args.file, 'utf8')) as { tab: string; spreadsheetId: string; values: Cell[][] }
-  if (!isTab(b.tab)) throw new UsageError(`Backup has unknown tab "${b.tab}"`)
+/** Put tabs back the way a backup has them (all of its tabs, or one). */
+export async function restore(ctx: Ctx, args: { file?: string; tab?: string }) {
+  if (!args.file) throw new UsageError('restore <backup-file> [--tab NAME]')
+  const b = JSON.parse(readFileSync(args.file, 'utf8')) as { spreadsheetId: string; tabs: Book['tabs'] }
   if (b.spreadsheetId !== ctx.spreadsheetId) throw new UsageError('Backup is from a different spreadsheet.')
-  const current = await readTab(ctx.spreadsheetId, b.tab)
-  await rewrite(ctx, b.tab, current, b.values, [`Restore ${b.tab} from ${args.file} (${b.values.length - 1} rows).`])
+  const tabs = b.tabs.filter((t) => !args.tab || norm(t.title) === norm(args.tab))
+  if (tabs.length === 0) throw new UsageError(`Backup has no tab "${args.tab}". It has: ${b.tabs.map((t) => t.title).join(', ')}`)
+  const current = await readBook(ctx.spreadsheetId, 'FORMULA')
+  for (const t of tabs) {
+    const cur = findTab(current, t.title)
+    ctx.out(`Restore ${t.title} (${t.values.length} rows)${cur ? '' : ' — the tab no longer exists; re-create it first (e.g. put-workout), then restore'}.`)
+    if (!cur || ctx.dryRun) continue
+    await restoreTab(ctx.spreadsheetId, t.title, t.values, Math.max(cur.values.length, t.values.length), Math.max(...cur.values.map((r) => r.length), ...t.values.map((r) => r.length), 1))
+  }
+  if (ctx.dryRun) ctx.out('(dry run: nothing written)')
 }
 
 // ---------- exercise library ----------
@@ -515,47 +521,20 @@ export async function similar(ctx: Ctx, args: { lift?: string }) {
   for (const e of similarExercises(target, db, 20)) ctx.out(`  ${e.name}  —  ${describeExercise(e)}`)
 }
 
-/** Permanently swap an exercise, in one workout or all of them. */
-export async function swap(ctx: Ctx, args: { from?: string; to?: string; workout?: string; tm?: number }) {
-  if (!args.from || !args.to) throw new UsageError('swap "<old lift>" "<new lift>" [--workout X] [--tm N]')
-  const [planValues, liftValues, workoutValues] = await Promise.all([
-    readTab(ctx.spreadsheetId, 'Exercises'),
-    readTab(ctx.spreadsheetId, 'Lifts'),
-    readTab(ctx.spreadsheetId, 'Workouts'),
-  ])
-  let workout: string | undefined
-  if (args.workout) {
-    workout = parseWorkouts(workoutValues, []).find((w) => norm(w.name) === norm(args.workout!))?.name
-    if (!workout) throw new UsageError(`No workout "${args.workout}".`)
+/** From now on, do another exercise instead (in one workout or all). The old row keeps its history. */
+export async function swap(ctx: Ctx, args: { from?: string; to?: string; workout?: string; max?: number }) {
+  if (!args.from || !args.to) throw new UsageError('swap "<old>" "<new>" [--workout X] [--max N]')
+  const s = await snapshot(ctx)
+  const workout = args.workout ? findWorkout(s, args.workout).name : undefined
+  const rows = s.rows.filter((r) => norm(r.name) === norm(args.from!) && r.planned && (!workout || r.workout === workout))
+  if (rows.length === 0) throw new UsageError(`"${args.from}" isn't planned in ${workout ?? 'any workout'}.`)
+  const needsMax = rows.some((r) => r.max != null || r.template || parseProgressionRef(r.progression).increment != null)
+  const known = s.lifts.find((l) => norm(l.lift) === norm(args.to!))?.trainingMax
+  if (needsMax && args.max === undefined && known == null) {
+    const old = rows.find((r) => r.max != null)?.max
+    throw new UsageError(`${args.from} works off a max, so ${args.to} needs one too. Re-run with --max <weight>${old != null ? ` (${args.from} is ${old})` : ''}.`)
   }
-  const r = renameLiftInPlan(planValues, { from: args.from, to: args.to, workout })
-  if (r.count === 0) throw new UsageError(`"${args.from}" doesn't appear in ${workout ?? 'any workout'}.`)
-  const before = parsePlan(planValues, [])
-  const after = parsePlan(r.values, [])
-  const lifts = parseLifts(liftValues, [])
-  const usesPct = after.some((x) => norm(x.lift) === norm(args.to!) && x.pct != null)
-  const target = findLift(lifts, args.to)
-  if (usesPct && target?.trainingMax == null && args.tm === undefined) {
-    const old = findLift(lifts, args.from)
-    throw new UsageError(
-      `${args.to} is used with percentages but has no ${old?.progression === 'reps' ? 'top-set weight' : 'training max'}. ` +
-        `Re-run with --tm <weight>${old?.trainingMax != null ? ` (${args.from} is ${old.trainingMax})` : ''}.`,
-    )
-  }
-  const touched = [...new Set(after.filter((x) => norm(x.lift) === norm(args.to!)).map((x) => x.workout))]
-  await rewrite(ctx, 'Exercises', planValues, r.values, [
-    `Swap ${args.from} → ${args.to} in ${workout ?? 'every workout'}: ${r.count} rows.`,
-    ...touched.flatMap((w) => diffWorkout(before, after, w).map((l) => `${w} ${l}`)),
-  ])
-  if (args.tm !== undefined) {
-    const old = findLift(lifts, args.from)
-    await setLift(ctx, {
-      lift: args.to,
-      tm: args.tm,
-      inc: target ? undefined : (old?.increment ?? 5),
-      progression: target ? undefined : (old?.progression ?? 'cycle'),
-      reason: `swapped in for ${args.from}`,
-    })
-  }
+  return apply(ctx, [{ type: 'swap', from: args.from, to: args.to, ...(workout ? { workout } : {}), ...(args.max !== undefined ? { max: args.max } : needsMax && known != null ? { max: known } : {}) }])
 }
 
+export { PROGRESSIONS_TAB }

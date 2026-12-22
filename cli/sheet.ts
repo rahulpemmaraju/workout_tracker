@@ -10,12 +10,15 @@ import * as cmd from './commands'
 
 const HELP = `Workout Tracker sheet CLI
 
+The sheet is the program: a tab per workout, a row per exercise (Exercise | Sets × Reps | Progression |
+Max | Notes), then a column per session ("225x5, 205x8"), plus a Progressions tab for % waves.
+You can also just edit the sheet by hand; this CLI makes the same edits the app does.
+
 Usage: npm run -s sheet -- <command> [args] [--dry-run]
 
 Read
   status                              settings, workouts (schedule, wave position, next date), lifts, warnings (JSON)
-  dump <tab> [--workout X] [--lift X] [--last N]
-                                      rows of Settings | Lifts | Workouts | Exercises | Log | TMHistory | Calendar (JSON)
+  dump <tab>                          a tab's cells, one line per row (formulas as written)
   workout [<name>] [--week N]         a workout with computed weights (default: today's or the next one)
   calendar [--from YYYY-MM-DD] [--days N]
                                       done / planned / missed / moved workouts by date
@@ -23,24 +26,32 @@ Read
   exercises <words>                   search the exercise library (free-exercise-db)
   similar <lift>                      library exercises that work the same muscles
 
-Write (backs up the tab first; add --dry-run to preview)
+Write (backs up the tabs it touches; add --dry-run to preview every cell it would change)
   put-workout <name> --file rows.json [--days mon,thu] [--every N] [--start YYYY-MM-DD]
-                                      create or replace a workout's exercises (rows: JSON array; "-" or stdin also works)
+                                      create a workout, or set its exercise rows (in order). rows.json:
+                                      [{"exercise":"Back Squat","sets":"3x8","progression":"5/3/1","max":275},
+                                       {"exercise":"Leg Curl","sets":"3x10-12 @70","notes":"slow"}]
+                                      Rows left out stop being planned but keep their logged history.
   schedule <name> [--days mon,thu|none] [--every N] [--start YYYY-MM-DD] [--active true|false]
-                  [--week N] [--cycle N] [--rename NEW]
-  delete-workout <name>
-  set-lift <lift> [--tm N] [--inc N] [--progression cycle|reps] [--reason TEXT]
+                  [--week N] [--rename NEW]
+                                      --week N: the next session is wave week N
+  delete-workout <name>               deletes the tab, history included
+  set-lift <lift> [--max N] [--progression "5/3/1" | "+5" | "5/3/1 +10" | none] [--workout X]
+                                      Max = training max (wave lifts) or top-set weight (+N lifts)
   set key=value ...                   settings: unit round_to bar_weight plates
-  swap "<old>" "<new>" [--workout X] [--tm N]
-                                      permanently swap an exercise (in one workout, or all)
-  move <workout> <scheduled date> <new date>
-  skip <workout> <scheduled date>
-  unmove <workout> <scheduled date>   undo a move or skip
-  log-session <workout> --date YYYY-MM-DD [--week N] [--cycle N] [--note TEXT] --file sets.json
-                                      append a past session to the Log (sets: [{lift, weight, reps, target_weight?, amrap?}])
-  migrate                             convert an old-format sheet (Programs tab) into workouts
+  put-progression <name> --file wave.json
+                                      add/replace a wave: {"weeks":[["65% x5","75% x5","85% x5+"],...],
+                                      "labels":["5s","3s","1s","Deload"],"increment":10}
+  swap "<old>" "<new>" [--workout X] [--max N]
+                                      from now on do <new> (its own row, under <old>, which keeps its history)
+  move <workout> <next date> <new date>
+  skip <workout> <next date>          only a workout's next session can be moved or skipped
+  unmove <workout>                    put its next session back on its scheduled date
+  log-session <workout> --date YYYY-MM-DD [--note TEXT] --file cells.json
+                                      a past session: {"Back Squat":"W1 140x5, 165x5, 185x8","Leg Curl":"70x12,12,11"}
+  migrate                             convert an old-format sheet (Workouts/Exercises/Log tabs) to workout tabs
   backups                             list recent backups
-  restore <backup-file>               put a tab back the way it was
+  restore <backup-file> [--tab NAME]  put tabs back the way a backup has them
 
 Setup
   auth                                sign the CLI in to Google (opens the browser)
@@ -88,11 +99,9 @@ async function main() {
       rename: { type: 'string' },
       lift: { type: 'string' },
       last: { type: 'string' },
-      tm: { type: 'string' },
-      inc: { type: 'string' },
+      max: { type: 'string' },
+      tab: { type: 'string' },
       progression: { type: 'string' },
-      reason: { type: 'string' },
-      cycle: { type: 'string' },
       note: { type: 'string' },
       from: { type: 'string' },
       date: { type: 'string' },
@@ -119,13 +128,13 @@ async function main() {
   configureSheets({ getToken: getAccessToken })
   const ctx: cmd.Ctx = { spreadsheetId: await resolveSpreadsheet(), dryRun: !!o['dry-run'], backupDir: BACKUP_DIR, out }
 
-  const readRows = async (what: string) => {
+  const readJson = async (what: string) => {
     const text = o.file && o.file !== '-' ? readFileSync(o.file, 'utf8') : await readStdin()
-    if (!text.trim()) throw new cmd.UsageError(`${what}: pass rows with --file rows.json or on stdin`)
+    if (!text.trim()) throw new cmd.UsageError(`${what}: pass JSON with --file x.json or on stdin`)
     try {
       return JSON.parse(text) as unknown
     } catch (e) {
-      throw new cmd.UsageError(`Rows are not valid JSON: ${(e as Error).message}`)
+      throw new cmd.UsageError(`Not valid JSON: ${(e as Error).message}`)
     }
   }
 
@@ -133,7 +142,7 @@ async function main() {
     case 'status':
       return cmd.status(ctx)
     case 'dump':
-      return cmd.dump(ctx, { tab: rest[0], workout: o.workout, lift: o.lift, last: n(o.last, '--last') })
+      return cmd.dump(ctx, { tab: rest.join(' ') || o.tab })
     case 'workout':
     case 'day':
       return cmd.workout(ctx, { name: rest.join(' ') || o.workout, week: n(o.week, '--week') })
@@ -144,7 +153,7 @@ async function main() {
     case 'put-workout':
       return cmd.putWorkout(ctx, {
         name: rest.join(' ') || o.workout,
-        rows: await readRows('put-workout'),
+        rows: await readJson('put-workout'),
         days: o.days,
         every: n(o.every, '--every'),
         start: o.start,
@@ -157,38 +166,37 @@ async function main() {
         start: o.start,
         active: o.active,
         week: n(o.week, '--week'),
-        cycle: n(o.cycle, '--cycle'),
         rename: o.rename,
       })
     case 'delete-workout':
       return cmd.deleteWorkout(ctx, { name: rest.join(' ') || o.workout })
     case 'set-lift':
-      return cmd.setLift(ctx, { lift: rest.join(' '), tm: n(o.tm, '--tm'), inc: n(o.inc, '--inc'), progression: o.progression, reason: o.reason })
+      return cmd.setLift(ctx, { lift: rest.join(' ') || o.lift, max: n(o.max, '--max'), progression: o.progression, workout: o.workout })
     case 'set':
       return cmd.set(ctx, { pairs: rest })
+    case 'put-progression':
+      return cmd.putProgression(ctx, { name: rest.join(' '), wave: await readJson('put-progression') })
     case 'swap':
-      return cmd.swap(ctx, { from: rest[0], to: rest[1], workout: o.workout, tm: n(o.tm, '--tm') })
+      return cmd.swap(ctx, { from: rest[0], to: rest[1], workout: o.workout, max: n(o.max, '--max') })
     case 'move':
-      return cmd.move(ctx, { name: rest[0], from: rest[1], to: rest[2], note: o.note })
+      return cmd.move(ctx, { name: rest[0], from: rest[1], to: rest[2] })
     case 'skip':
-      return cmd.move(ctx, { name: rest[0], from: rest[1], to: '', note: o.note })
+      return cmd.move(ctx, { name: rest[0], from: rest[1], to: '' })
     case 'unmove':
-      return cmd.unmove(ctx, { name: rest[0], from: rest[1] })
+      return cmd.unmove(ctx, { name: rest.join(' ') || o.workout })
     case 'log-session':
       return cmd.logSession(ctx, {
         name: rest.join(' ') || o.workout,
         date: o.date,
-        week: n(o.week, '--week'),
-        cycle: n(o.cycle, '--cycle'),
         note: o.note,
-        sets: await readRows('log-session'),
+        cells: await readJson('log-session'),
       })
     case 'migrate':
       return cmd.migrate(ctx)
     case 'backups':
       return cmd.backups(ctx)
     case 'restore':
-      return cmd.restore(ctx, { file: rest[0] })
+      return cmd.restore(ctx, { file: rest[0], tab: o.tab })
     default:
       throw new cmd.UsageError(`Unknown command "${command}". Run: npm run -s sheet -- help`)
   }

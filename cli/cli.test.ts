@@ -3,138 +3,120 @@ import { mkdtempSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { configureSheets } from '../src/lib/google/sheets'
-import { parseSnapshot } from '../src/lib/sheetSchema'
-import { seedTabs } from '../src/lib/seed'
-import { getWorkout } from '../src/lib/plan'
-import { diffWorkout, validateWorkoutRows } from './planEdit'
+import { seedBook } from '../src/lib/seed'
+import { parseBook } from '../src/lib/book'
+import { findTab, findLayout } from '../src/lib/layout'
+import { tab } from '../src/lib/testing'
 import { fakeFetch, type FakeDb } from './fakeSheets'
 import * as cmd from './commands'
-
-describe('planEdit', () => {
-  const s = parseSnapshot(seedTabs())
-
-  it('rejects unknown columns and incomplete rows', () => {
-    const v = validateWorkoutRows('X', [{ lift: 'Squat', percent: 80 }, { sets: 3 }], s.lifts)
-    expect(v.errors.join('\n')).toMatch(/unknown column "percent"/)
-    expect(v.errors.join('\n')).toMatch(/Row 2: needs workout and lift/)
-  })
-
-  it('warns about lifts without a TM', () => {
-    const v = validateWorkoutRows('X', [{ lift: 'Row', reps: 5, pct: 80 }], s.lifts)
-    expect(v.errors).toEqual([])
-    expect(v.warnings[0]).toMatch(/"Row" has no row in Lifts/)
-  })
-
-  it('describes changes week by week', () => {
-    const after = s.plan.map((r) => (r.workout === 'Squat day' && r.week === 1 && r.pct === 65 ? { ...r, pct: 67.5 } : r))
-    expect(diffWorkout(s.plan, after, 'Squat day')).toEqual(['~ week 1:', '    - Squat 1x5 @65%', '    + Squat 1x5 @67.5%'])
-    expect(diffWorkout(s.plan, s.plan.filter((r) => r.lift !== 'DB Row'), 'Upper')).toEqual(['~ every week:', '    - DB Row 4x10 @60'])
-  })
-})
 
 describe('commands (fake Google API)', () => {
   let db: FakeDb
   let lines: string[]
   let ctx: cmd.Ctx
   beforeEach(() => {
-    db = { id: 'sheet1', tabs: structuredClone(seedTabs()) as FakeDb['tabs'] }
+    db = { id: 'sheet1', book: structuredClone(seedBook()), calls: [] }
     vi.stubGlobal('fetch', fakeFetch(db))
     configureSheets({ getToken: () => 'tok' })
     lines = []
+    // A Monday: Squat day is today.
     ctx = { spreadsheetId: 'sheet1', dryRun: false, backupDir: mkdtempSync(join(tmpdir(), 'wt-')), out: (s) => lines.push(s), today: '2026-12-21' }
   })
   afterEach(() => vi.unstubAllGlobals())
-  const snap = () => parseSnapshot(db.tabs as never)
+  const snap = () => parseBook(db.book)
+  const cells = (title: string) => findTab(db.book, title)!.values.map((r) => r.map((c) => String(c ?? '')).join('|').replace(/\|+$/, ''))
+  const rowsOf = (w: string) => snap().rows.filter((r) => r.workout === w).map((r) => [r.name, r.sets, r.progression, r.max ?? ''])
 
-  it('put-workout --dry-run reports the diff and writes nothing', async () => {
-    const before = JSON.stringify(db.tabs)
-    await cmd.putWorkout({ ...ctx, dryRun: true }, {
-      name: 'Arms',
-      days: 'sat',
+  it('put-workout --dry-run shows each cell it would write and writes nothing', async () => {
+    const before = JSON.stringify(db.book)
+    await cmd.putWorkout({ ...ctx, dryRun: true }, { name: 'Arms', days: 'sat', rows: [{ exercise: 'Curl', sets: '3x12' }, { exercise: 'Pushdown', sets: '3x12', notes: 'cable' }] })
+    expect(lines.some((l) => l.includes('add tab "Arms"'))).toBe(true)
+    expect(lines).toContain('  Arms!A6: "Pushdown"')
+    expect(lines.at(-1)).toBe('(dry run: nothing written)')
+    expect(JSON.stringify(db.book)).toBe(before)
+  })
+
+  it('put-workout creates a workout tab', async () => {
+    await cmd.putWorkout(ctx, { name: 'Arms', days: 'sat', rows: [{ exercise: 'Curl', sets: '3x12 @30' }, { exercise: 'Pushdown', sets: '3x12', notes: 'cable' }] })
+    expect(snap().workouts.find((w) => w.name === 'Arms')).toMatchObject({ days: [6], active: true })
+    expect(rowsOf('Arms')).toEqual([['Curl', '3x12 @30', '', ''], ['Pushdown', '3x12', '', '']])
+  })
+
+  it('put-workout edits rows in place, keeps logged history, backs up, and restores', async () => {
+    await cmd.logSession(ctx, { name: 'Upper', date: '2026-12-16', cells: { 'DB Row': '60x10x4', Bench: '185x5, 160x8x3' } })
+    lines = []
+    await cmd.putWorkout(ctx, {
+      name: 'upper',
       rows: [
-        { order: 1, lift: 'Curl', sets: 3, reps: 12 },
-        { order: 2, lift: 'Pushdown', sets: 3, reps: 12, notes: 'cable' },
+        { exercise: 'Bench', sets: '1x5, 3x8', progression: '+5', max: 190 },
+        { exercise: 'Face Pull', sets: '3x15' },
+        { exercise: 'Chin-up', sets: '3x10' },
       ],
     })
-    expect(lines[0]).toBe('New workout "Arms": 2 rows.')
-    expect(lines).toContain('+ every week: Curl 3x12; Pushdown 3x12 (cable)')
-    expect(lines.at(-1)).toBe('(dry run: nothing written)')
-    expect(JSON.stringify(db.tabs)).toBe(before)
+    const s = snap()
+    // DB Row has history, so its row stays (log-only); Face Pull is new.
+    expect(s.rows.filter((r) => r.workout === 'Upper' && r.planned).map((r) => r.name)).toEqual(['Bench', 'Face Pull', 'Chin-up'])
+    expect(s.rows.find((r) => r.name === 'DB Row')).toMatchObject({ planned: false })
+    expect(s.lifts.find((l) => l.lift === 'Bench')).toMatchObject({ trainingMax: 190, progression: 'reps' })
+    expect(s.sessions.find((x) => x.workout === 'Upper')!.sets.filter((x) => x.lift === 'DB Row')).toHaveLength(4)
+    const backup = lines.find((l) => l.startsWith('Saved.'))!.split(': ').at(-1)!
+    expect(readdirSync(ctx.backupDir)).toHaveLength(2)
+    await cmd.restore(ctx, { file: backup })
+    expect(snap().rows.filter((r) => r.workout === 'Upper' && r.planned).map((r) => r.name)).toEqual(['Bench', 'DB Row', 'Chin-up'])
   })
 
-  it('put-workout writes exercises + schedule, backs up, and can be restored', async () => {
-    await cmd.putWorkout(ctx, { name: 'Arms', days: 'sat', rows: [{ lift: 'Curl', sets: 3, reps: 12 }] })
-    expect(snap().workouts.find((w) => w.name === 'Arms')).toMatchObject({ days: [6], active: true })
-    await cmd.putWorkout(ctx, { name: 'squat day', rows: [{ week: 1, lift: 'Squat', sets: 5, reps: 5, pct: 70 }, { week: 2, lift: 'Squat', sets: 5, reps: 3, pct: 80 }] })
-    expect(snap().plan.filter((r) => r.workout === 'Squat day')).toHaveLength(2)
-    const backup = readdirSync(ctx.backupDir).filter((f) => f.endsWith('Exercises.json')).sort().at(-1)!
-    await cmd.restore(ctx, { file: join(ctx.backupDir, backup) })
-    expect(snap().plan.filter((r) => r.workout === 'Squat day')).toHaveLength(16)
+  it('put-workout refuses rows it can’t read', async () => {
+    await expect(cmd.putWorkout(ctx, { name: 'X', rows: [{ exercise: 'Squat', reps: 5 }] })).rejects.toThrow(/unknown key "reps"/)
+    await expect(cmd.putWorkout(ctx, { name: 'X', rows: [{ exercise: 'Squat', sets: 'lots' }] })).rejects.toThrow(/not understood/)
+    await expect(cmd.putWorkout(ctx, { name: 'X', rows: [{ exercise: 'Squat', progression: 'Smolov', max: 300 }] })).rejects.toThrow(/no progression "Smolov"/)
   })
 
-  it('put-workout refuses invalid rows', async () => {
-    await expect(cmd.putWorkout(ctx, { name: 'X', rows: [{ lift: 'Squat', pcnt: 70 }] })).rejects.toThrow(/unknown column/)
-  })
-
-  it('schedule changes days, interval, wave position, and renames everywhere', async () => {
+  it('schedule changes days, interval, wave week, and renames the tab', async () => {
     await cmd.schedule(ctx, { name: 'squat day', days: 'mon,thu', every: 2, week: 3 })
-    expect(snap().workouts[0]).toMatchObject({ name: 'Squat day', days: [1, 4], every: 2, start: '2026-12-20', week: 3 })
+    expect(snap().workouts.find((w) => w.name === 'Squat day')).toMatchObject({ days: [1, 4], every: 2, start: '2026-12-20', week: 3 })
+    expect(findLayout(db.book, 'Squat day')!.next?.date).toBe('2026-12-21')
     await expect(cmd.schedule(ctx, { name: 'Squat day', week: 9 })).rejects.toThrow(/1\.\.4/)
-    await cmd.move(ctx, { name: 'Squat day', from: '2026-12-21', to: '2026-12-22' })
     await cmd.schedule(ctx, { name: 'Squat day', rename: 'Legs' })
     const s = snap()
-    expect(s.workouts[0].name).toBe('Legs')
-    expect(s.plan.filter((r) => r.workout === 'Legs')).toHaveLength(16)
-    expect(s.pins[0].workout).toBe('Legs')
+    expect(s.workouts.map((w) => w.name)).toEqual(['Legs', 'Upper', 'Pull'])
+    expect(s.workouts[0].week).toBe(3)
   })
 
-  it('set-lift switches progression, sets the weight and logs TM history', async () => {
-    await cmd.setLift(ctx, { lift: 'squat', tm: 285, progression: 'reps', reason: 'switch to top sets' })
-    expect(snap().lifts.find((l) => l.lift === 'Squat')).toMatchObject({ progression: 'reps', trainingMax: 285 })
-    expect(db.tabs.TMHistory.at(-1)).toEqual(['2026-12-21', 'Squat', 275, 285, 'switch to top sets'])
+  it('set-lift sets the Max and switches progression', async () => {
+    await cmd.setLift(ctx, { lift: 'squat', max: 285 })
+    expect(snap().lifts.find((l) => l.lift === 'Squat')).toMatchObject({ progression: 'cycle', trainingMax: 285 })
+    await cmd.setLift(ctx, { lift: 'Squat', progression: '+5' })
+    expect(snap().lifts.find((l) => l.lift === 'Squat')).toMatchObject({ progression: 'reps', increment: 5, trainingMax: 285 })
+    await expect(cmd.setLift(ctx, { lift: 'Squat', progression: 'Smolov' })).rejects.toThrow(/No progression "Smolov"/)
   })
 
-  it('log-session appends a past session like the app does, and refuses duplicates', async () => {
-    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-19', sets: [{ lift: 'Squat', weight: 200, reps: 5 }] })).rejects.toThrow(/--week/)
-    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-19', week: 1, sets: [{ lift: 'Squat', wt: 200 }] })).rejects.toThrow(/unknown key "wt"[\s\S]*reps is required/)
-    await cmd.logSession(ctx, {
-      name: 'squat day', date: '2026-12-19', week: 3, note: 'ported',
-      sets: [
-        { lift: 'squat', weight: 205, reps: 6, target_weight: 205, target_reps: '1+' },
-        { lift: 'Leg Curl', weight: 50, reps: 12 },
-        { lift: 'Leg Curl', weight: 55, reps: 10 },
-      ],
-    })
-    expect(lines).toContain('  Leg Curl: 50×12, 55×10')
+  it('log-session writes a date column in order, and refuses duplicates and bad cells', async () => {
+    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-14', cells: { Squat: 'heavy' } })).rejects.toThrow(/not understood/)
+    await cmd.logSession(ctx, { name: 'squat day', date: '2026-12-14', note: 'ported', cells: { Squat: 'W2 195x3, 220x3, 250x5', 'Leg Curl': '50x12, 55x10' } })
+    await cmd.logSession(ctx, { name: 'squat day', date: '2026-12-07', cells: { Squat: 'W1 180x5, 205x5, 235x8', 'Back Extension': 'BWx15x2' } })
+    const t = cells('Squat day')
+    expect(t[3]).toBe('Exercise|Sets × Reps|Progression|Max|Notes|2026-12-07|2026-12-14')
+    expect(t).toContain('Back Extension|||||BWx15x2')
     const s = snap()
-    expect(s.sessions.at(-1)).toMatchObject({ workout: 'Squat day', date: '2026-12-19', week: 3, notes: 'ported' })
-    expect(s.sessions.at(-1)!.sets[0]).toMatchObject({ lift: 'Squat', setNo: 1, targetWeight: 205, weight: 205, reps: 6, amrap: true })
-    expect(s.lastWeights['leg curl']).toEqual([50, 55])
-    expect(s.lastWeights.squat).toBeUndefined()
-    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-19', week: 3, sets: [{ lift: 'Squat', weight: 1, reps: 1 }] })).rejects.toThrow(/already logged/)
+    expect(s.sessions.filter((x) => x.workout === 'Squat day').map((x) => [x.date, x.week, x.notes])).toEqual([['2026-12-07', 1, ''], ['2026-12-14', 2, 'ported']])
+    expect(s.lastWeights['leg curl']).toEqual([[50, 55]])
+    // Logging past sessions doesn't change the Max.
+    expect(s.lifts.find((l) => l.lift === 'Squat')!.trainingMax).toBe(275)
+    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-14', cells: { Squat: '1x1' } })).rejects.toThrow(/already logged/)
+    await expect(cmd.logSession(ctx, { name: 'Squat day', date: '2027-01-14', cells: { Squat: '1x1' } })).rejects.toThrow(/future/)
   })
 
-  it('log-session adds missing columns to an old-format Log header', async () => {
-    db.tabs.Log = [['timestamp', 'date', 'session_id', 'program', 'cycle', 'week', 'day', 'lift', 'set_no', 'target_weight', 'target_reps', 'actual_weight', 'actual_reps', 'amrap', 'notes']]
-    await cmd.logSession(ctx, { name: 'Squat day', date: '2026-12-19', week: 1, sets: [{ lift: 'Leg Curl', weight: 50, reps: 12 }] })
-    expect(db.tabs.Log[0]).toContain('workout')
-    expect(snap().sessions.at(-1)).toMatchObject({ workout: 'Squat day', date: '2026-12-19' })
-  })
-
-  it('set validates keys and points per-workout keys to schedule', async () => {
+  it('set validates settings keys', async () => {
     await expect(cmd.set(ctx, { pairs: ['colour=red'] })).rejects.toThrow(/Unknown setting/)
-    await expect(cmd.set(ctx, { pairs: ['schedule=mon'] })).rejects.toThrow(/per workout/)
     await cmd.set(ctx, { pairs: ['unit=kg', 'bar_weight=20'] })
     expect(snap().settings).toMatchObject({ unit: 'kg', barWeight: 20 })
   })
 
-  it('move, skip and unmove one occurrence', async () => {
+  it('move, skip and unmove the next session (via the "(next)" column)', async () => {
     await cmd.move(ctx, { name: 'Pull', from: '2026-12-25', to: '2026-12-26' })
     await cmd.move(ctx, { name: 'upper', from: '2026-12-23', to: '' })
-    expect(snap().pins).toEqual([
-      { workout: 'Pull', from: '2026-12-25', date: '2026-12-26', note: '' },
-      { workout: 'Upper', from: '2026-12-23', date: '', note: '' },
-    ])
+    expect(findLayout(db.book, 'Pull')!.next?.date).toBe('2026-12-26')
+    expect(findLayout(db.book, 'Upper')!.next?.date).toBe('2026-12-30')
     lines = []
     await cmd.calendar(ctx, { from: '2026-12-21', days: 7 })
     expect(lines).toEqual([
@@ -143,9 +125,10 @@ describe('commands (fake Google API)', () => {
       '2026-12-25  (Pull moved to 2026-12-26)',
       '2026-12-26  moved here from 2026-12-25: Pull',
     ])
-    await expect(cmd.move(ctx, { name: 'Pull', from: '2026-12-24', to: '2026-12-27' })).rejects.toThrow(/isn't scheduled/)
-    await cmd.unmove(ctx, { name: 'Pull', from: '2026-12-25' })
-    expect(snap().pins.map((p) => p.workout)).toEqual(['Upper'])
+    await expect(cmd.move(ctx, { name: 'Pull', from: '2027-01-01', to: '2027-01-02' })).rejects.toThrow(/Only Pull's next session/)
+    await cmd.unmove(ctx, { name: 'Pull' })
+    expect(findLayout(db.book, 'Pull')!.next?.date).toBe('2026-12-25')
+    await expect(cmd.unmove(ctx, { name: 'Pull' })).rejects.toThrow(/isn't moved/)
   })
 
   it('workout prints computed weights (default: today’s)', async () => {
@@ -158,38 +141,58 @@ describe('commands (fake Google API)', () => {
     lines = []
     await cmd.workout(ctx, { name: 'upper' })
     expect(lines[1]).toBe('  Bench [top set 185]: 185×5, —×8 ×3')
-    const s = snap()
-    expect(getWorkout(s.plan, 'Squat day', 1, s.lifts, s.settings)[0].sets[0].targetWeight).toBe(180)
   })
 
-  it('swap renames in one workout or all, and needs a weight for %-based work', async () => {
-    await cmd.swap(ctx, { from: 'Leg Curl', to: 'Seated Leg Curl' })
-    expect(snap().plan.filter((r) => r.lift === 'Seated Leg Curl')).toHaveLength(1)
-    expect(lines[0]).toBe('Swap Leg Curl → Seated Leg Curl in every workout: 1 rows.')
-    await expect(cmd.swap(ctx, { from: 'Squat', to: 'Front Squat', workout: 'Squat day' })).rejects.toThrow(/--tm/)
-    await cmd.swap(ctx, { from: 'Squat', to: 'Front Squat', workout: 'Squat day', tm: 225 })
-    const s = snap()
-    expect(s.plan.filter((r) => r.lift === 'Front Squat')).toHaveLength(15)
-    expect(s.lifts.find((l) => l.lift === 'Front Squat')).toMatchObject({ trainingMax: 225, increment: 10, progression: 'cycle' })
+  it('swap adds the new exercise under the old one, which keeps its history', async () => {
+    await expect(cmd.swap(ctx, { from: 'Squat', to: 'Front Squat' })).rejects.toThrow(/--max/)
+    await cmd.swap(ctx, { from: 'Squat', to: 'Front Squat', max: 225 })
+    expect(rowsOf('Squat day')).toEqual([['Squat', '', '', 275], ['Front Squat', '', '5/3/1 BBB', 225], ['Leg Curl', '3x12 @50', '', '']])
+    await cmd.swap(ctx, { from: 'Leg Curl', to: 'Nordic Curl' })
+    expect(snap().rows.filter((r) => r.planned && r.workout === 'Squat day').map((r) => r.name)).toEqual(['Front Squat', 'Nordic Curl'])
   })
 
-  it('delete-workout removes its row and exercises', async () => {
+  it('put-progression adds a wave that a lift can use', async () => {
+    await expect(cmd.putProgression(ctx, { name: 'Wave', wave: { weeks: [['70% x5', 'lots']] } })).rejects.toThrow(/"lots" not understood/)
+    await cmd.putProgression(ctx, { name: '3 week', wave: { weeks: [['70% x5', '80% x5+'], ['75% x3', '85% x3+'], ['80% x1', '90% x1+']], increment: 5 } })
+    expect(snap().templates.find((t) => t.name === '3 week')).toMatchObject({ increment: 5 })
+    await cmd.setLift(ctx, { lift: 'Deadlift', progression: '3 week' })
+    lines = []
+    await cmd.workout(ctx, { name: 'Pull' })
+    expect(lines[0]).toBe('Pull · week 1/3 · cycle 1 (lb)')
+    expect(lines[1]).toBe('  Deadlift [TM 315]: 220×5, 250×5+, —×5 ×3')
+  })
+
+  it('delete-workout removes its tab', async () => {
     await cmd.deleteWorkout(ctx, { name: 'pull' })
-    const s = snap()
-    expect(s.workouts.map((w) => w.name)).toEqual(['Squat day', 'Upper'])
-    expect(s.plan.some((r) => r.workout === 'Pull')).toBe(false)
+    expect(snap().workouts.map((w) => w.name)).toEqual(['Squat day', 'Upper'])
+    expect(findTab(db.book, 'Pull')).toBeUndefined()
   })
 
-  it('old-format sheets: commands ask to convert, migrate converts', async () => {
-    db.tabs = {
-      Settings: [['key', 'value'], ['active_program', 'P'], ['schedule', 'mon']],
-      Lifts: [['lift', 'training_max'], ['Squat', 300]],
-      Programs: [['program', 'week', 'day', 'lift', 'sets', 'reps', 'pct'], ['P', 1, 1, 'Squat', 5, 5, 75]],
+  it('dump prints a tab with row numbers', async () => {
+    await cmd.dump(ctx, { tab: 'pull' })
+    expect(lines).toEqual(['  1: Days | Fri', '  2: Every | 1 week', '  4: Exercise | Sets × Reps | Progression | Max | Notes', '  5: Deadlift | 1x5, 2x5 | +10 | 315', '  6: Hanging Leg Raise | 3x15'])
+  })
+
+  it('old-format sheets: commands ask to convert, migrate converts and leaves the old tabs', async () => {
+    db.book = {
+      tabs: [
+        tab('Settings', [['key', 'value'], ['unit', 'lb']], 1),
+        tab('Lifts', [['lift', 'progression', 'training_max', 'increment'], ['Squat', 'cycle', 300, 10]], 2),
+        tab('Workouts', [['workout', 'days', 'every', 'start', 'active', 'cycle', 'week'], ['Legs', 'mon', 1, '', 'TRUE', 1, 1]], 3),
+        tab('Exercises', [['workout', 'week', 'order', 'lift', 'sets', 'reps', 'pct'], ['Legs', '', 1, 'Squat', 5, 5, 75]], 4),
+        tab('Log', [['timestamp', 'date', 'session_id', 'workout', 'cycle', 'week', 'lift', 'set_no', 'target_weight', 'target_reps', 'actual_weight', 'actual_reps', 'amrap', 'notes']], 5),
+      ],
     }
-    await expect(cmd.status(ctx)).rejects.toThrow(/old Programs format/)
+    await expect(cmd.status(ctx)).rejects.toThrow(/migrate/)
+    await cmd.migrate({ ...ctx, dryRun: true })
+    expect(findTab(db.book, 'Legs')).toBeUndefined()
     await cmd.migrate(ctx)
-    expect(snap().workouts.map((w) => [w.name, w.days])).toEqual([['Squat day', [1]]])
-    expect(db.tabs.Programs).toHaveLength(2) // left as is
+    expect(snap().workouts.map((w) => [w.name, w.days])).toEqual([['Legs', [1]]])
+    expect(rowsOf('Legs')).toEqual([['Squat', '5x5 @75%', '', 300]])
+    expect(findTab(db.book, 'Exercises')!.values).toHaveLength(2)
+    lines = []
+    await cmd.migrate(ctx)
+    expect(lines).toEqual(['Nothing to convert.'])
   })
 
   it('similar and exercises work without Google', async () => {

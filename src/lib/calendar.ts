@@ -1,10 +1,11 @@
-// Dates for named workouts. Each workout repeats on its weekdays every N weeks. A pin moves one
-// occurrence to another date (or skips it). A logged session counts for the nearest occurrence of
-// its workout (within 3 days), so doing Monday's workout on Tuesday, or on Sunday, ticks it off.
+// Dates for named workouts. Each workout repeats on its weekdays every N weeks. Its "(next)" column
+// can put the next occurrence on another date: that occurrence counts as moved (and any scheduled
+// dates it jumped over as skipped). A logged session counts for the nearest occurrence of its workout
+// (within 3 days), so doing Monday's workout on Tuesday, or on Sunday, ticks it off.
 // Each workout's wave moves on when it's done, so upcoming occurrences are numbered from its
 // current week; missed ones don't use up a wave week.
 
-import type { LoggedSession, Snapshot, Workout, WorkoutRef } from './types'
+import type { LoggedSession, Pin, Snapshot, Workout, WorkoutRef } from './types'
 import { nextWeek, waveLength } from './plan'
 
 // ---------- dates (local, YYYY-MM-DD) ----------
@@ -58,25 +59,78 @@ export interface Occurrence {
   moved: boolean
 }
 
+type Sched = Pick<Snapshot, 'workouts' | 'sessions'>
+
+/** A workout's scheduled dates in [from, until], by its own rule (even if it's turned off). */
+function ruleDates(w: Workout, from: string, until: string): Occurrence[] {
+  const on = { ...w, active: true }
+  const out: Occurrence[] = []
+  for (let d = from; d <= until; d = addDays(d, 1)) if (isScheduled(on, d)) out.push({ workout: w.name, date: d, from: d, moved: false })
+  return out
+}
+
+/**
+ * The moves a workout's "(next)" column date implies. The scheduled occurrence it replaces is the
+ * first one after the last session that the session didn't tick off; scheduled dates between that
+ * and the new date are skipped.
+ */
+export function pinsFromNext(w: Workout, sessions: LoggedSession[], next: string, today?: string): Pin[] {
+  const pin = (from: string, date: string): Pin => ({ workout: w.name, from, date, note: '' })
+  if (w.days.length === 0) return [pin(next, next)] // not scheduled: it's just on that date
+  const mine = sessions.filter((x) => norm(x.workout) === norm(w.name))
+  const last = mine.reduce<string | null>((m, x) => (!m || x.date > m ? x.date : m), null)
+  const span = 7 * w.every
+  // Scheduled dates it can stand for: after the last session (else from today, or a period back).
+  const lo = last ? addDays(last, -CLAIM_DAYS) : (today && today < next ? today : addDays(next, -span))
+  const rule = ruleDates(w, lo, addDays(next > lo ? next : lo, 2 * span + 7))
+  const claimed = doneOccurrences(rule, mine.filter((x) => x.date >= addDays(lo, -CLAIM_DAYS)))
+  // With the next date still ahead, scheduled dates already past were missed, not moved.
+  const current = (d: string) => !today || next < today || d >= today
+  const open = rule.filter((o) => !claimed.has(o) && (!last || o.date > last) && current(o.date)).map((o) => o.date)
+  if (open.length === 0) return [pin(next, next)]
+  const before = open.filter((d) => d < next)
+  if (open.includes(next)) return before.map((d) => pin(d, ''))
+  if (before.length) return [pin(before[0], next), ...before.slice(1).map((d) => pin(d, ''))]
+  return [pin(open[0], next)]
+}
+
+/** Every move implied by the workouts' "(next)" columns. */
+export const pinsOf = (s: Sched, today?: string): Pin[] =>
+  s.workouts.flatMap((w) => (w.active && w.nextDate ? pinsFromNext(w, s.sessions, w.nextDate, today) : []))
+
+/**
+ * The date to plan a workout's next session on, after a session on `after`: its first scheduled date
+ * after that one which that session doesn't tick off. Null if it has no days.
+ */
+export function scheduledAfter(s: Sched, workout: string, after: string): string | null {
+  const w = s.workouts.find((x) => norm(x.name) === norm(workout))
+  if (!w || w.days.length === 0) return null
+  const lo = addDays(after, -CLAIM_DAYS)
+  const rule = ruleDates(w, lo, addDays(after, 14 * w.every + 7))
+  const claimed = doneOccurrences(rule, s.sessions.filter((x) => norm(x.workout) === norm(w.name) && x.date >= addDays(lo, -CLAIM_DAYS)))
+  return rule.find((o) => o.date > after && !claimed.has(o))?.date ?? null
+}
+
 /** Occurrences of active workouts dated within [from, until], with moves applied. */
-export function occurrences(s: Snapshot, from: string, until: string): Occurrence[] {
+export function occurrences(s: Sched, from: string, until: string, today?: string): Occurrence[] {
   const active = new Map(s.workouts.filter((w) => w.active).map((w) => [norm(w.name), w]))
   const order = new Map(s.workouts.map((w, i) => [norm(w.name), i]))
-  const pinned = new Set(s.pins.map((p) => `${norm(p.workout)}|${p.from}`))
+  const pins = pinsOf(s, today)
+  const pinned = new Set(pins.map((p) => `${norm(p.workout)}|${p.from}`))
   const out: Occurrence[] = []
   for (let d = from; d <= until; d = addDays(d, 1)) {
     for (const w of active.values()) {
       if (isScheduled(w, d) && !pinned.has(`${norm(w.name)}|${d}`)) out.push({ workout: w.name, date: d, from: d, moved: false })
     }
   }
-  for (const p of s.pins) {
+  for (const p of pins) {
     const w = active.get(norm(p.workout))
-    if (w && p.date && p.date >= from && p.date <= until) out.push({ workout: w.name, date: p.date, from: p.from, moved: true })
+    if (w && p.date && p.date >= from && p.date <= until) out.push({ workout: w.name, date: p.date, from: p.from, moved: p.from !== p.date })
   }
   return out.sort((a, b) => a.date.localeCompare(b.date) || (order.get(norm(a.workout)) ?? 0) - (order.get(norm(b.workout)) ?? 0))
 }
 
-const CLAIM_DAYS = 3
+export const CLAIM_DAYS = 3
 
 /** Occurrences ticked off by a logged session of the same workout (nearest one, within 3 days). */
 export function doneOccurrences(occs: Occurrence[], sessions: LoggedSession[]): Set<Occurrence> {
@@ -118,7 +172,7 @@ export function buildCalendar(s: Snapshot, today: string, from: string, until: s
 
   const lo = addDays(from < today ? from : today, -CLAIM_DAYS - 1)
   const hi = addDays(until > today ? until : today, CLAIM_DAYS + 1)
-  const occs = occurrences(s, lo, hi)
+  const occs = occurrences(s, lo, hi, today)
   const done = doneOccurrences(occs, s.sessions.filter((x) => x.date >= lo && x.date <= hi))
 
   // Number upcoming occurrences through each workout's wave.
@@ -136,8 +190,8 @@ export function buildCalendar(s: Snapshot, today: string, from: string, until: s
     const n = nextWeek(ref.week, ref.cycle, waveLength(s.plan, o.workout))
     next.set(k, { workout: ref.workout, cycle: n.cycle, week: n.week })
   }
-  for (const p of s.pins) {
-    if (s.workouts.some((w) => w.active && norm(w.name) === norm(p.workout))) add(p.from, { kind: 'moved', workout: p.workout, from: p.from, to: p.date })
+  for (const p of pinsOf(s, today)) {
+    if (p.from !== p.date) add(p.from, { kind: 'moved', workout: p.workout, from: p.from, to: p.date })
   }
   return out
 }
@@ -147,6 +201,17 @@ export type Planned = Extract<DayEntry, { kind: 'planned' }>
 /** Workouts still to do on `date`. */
 export function plannedOn(s: Snapshot, date: string, today = todayIso()): Planned[] {
   return (buildCalendar(s, today, date, date).get(date) ?? []).filter((e): e is Planned => e.kind === 'planned')
+}
+
+/** A workout's next occurrence still to do, from today on (within 8 weeks): the one its "(next)" column is for. */
+export function nextOccurrenceOf(s: Snapshot, workout: string, today = todayIso()): Planned | null {
+  const until = addDays(today, 56)
+  const cal = buildCalendar(s, today, today, until)
+  for (let d = today; d <= until; d = addDays(d, 1)) {
+    const p = (cal.get(d) ?? []).find((e): e is Planned => e.kind === 'planned' && norm(e.occ.workout) === norm(workout))
+    if (p) return p
+  }
+  return null
 }
 
 /** The next workout still to do, from today on (within 8 weeks). */

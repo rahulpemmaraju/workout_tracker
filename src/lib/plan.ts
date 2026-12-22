@@ -12,6 +12,10 @@ export interface PlannedSet {
   defaultWeight: number | null
   /** For "reps" lifts: a set at >=100% of the working weight. Hitting all of them adds weight. */
   drivesProgression: boolean
+  /** The sheet row it's logged in (unset for an exercise added today). */
+  src?: string
+  /** From the row's wave template: its log cell gets the week tag. */
+  wave?: boolean
 }
 
 export interface PlannedExercise {
@@ -132,7 +136,7 @@ function resolveExercise(
       } else {
         ex.tmLift = tmLift?.lift ?? tmName
         targetWeight = null
-        ex.warning = `No training max for "${tmName}". Add it in the Lifts tab.`
+        ex.warning = `No Max for "${tmName}". Fill in its Max column in the sheet.`
       }
     }
 
@@ -144,8 +148,10 @@ function resolveExercise(
         amrap: r.amrap,
         pct,
         targetWeight,
-        defaultWeight: targetWeight ?? (pct == null ? lastManualWeight(lastWeights, lift, ex.sets) : null),
+        defaultWeight: targetWeight ?? (pct == null ? lastWeight(lastWeights, lift, ex.sets.length) : null),
         drivesProgression,
+        src: r.src,
+        wave: r.wave,
       })
     }
   }
@@ -177,8 +183,6 @@ export function cycleLiftsOf(plan: PlanRow[], workout: string, lifts: Lift[]): s
   return [...names]
 }
 
-// ---------- per-week <-> sheet rows ----------
-
 const sameRow = (a: PlanRow, b: PlanRow) =>
   norm(a.lift) === norm(b.lift) &&
   a.sets === b.sets &&
@@ -187,52 +191,20 @@ const sameRow = (a: PlanRow, b: PlanRow) =>
   a.amrap === b.amrap &&
   a.weight === b.weight &&
   norm(a.baseLift) === norm(b.baseLift) &&
-  a.notes === b.notes
+  a.notes === b.notes &&
+  a.src === b.src &&
+  !!a.wave === !!b.wave
 export const sameRows = (a: PlanRow[], b: PlanRow[]) => a.length === b.length && a.every((r, i) => sameRow(r, b[i]))
 
-/** Each wave week of a workout as its own list of rows (index 0 = week 1). */
-export function expandWeeks(plan: PlanRow[], workout: string, length = waveLength(plan, workout)): PlanRow[][] {
-  return Array.from({ length }, (_, i) => weekView(plan, workout, i + 1))
-}
-
 /**
- * Per-week lists back into sheet rows, written as compactly as possible: an exercise that's the same
- * in every week becomes one set of rows with a blank week; ones that change (5/3/1 waves) get a row
- * per week. If the weeks don't share the same exercises in the same order, every row gets its week.
+ * Set k (0-based) of this lift from the latest session that had that many sets (so skipping the
+ * back-offs one day doesn't pre-fill them with the top set's weight), else the latest one's last set.
  */
-export function compressWeeks(workout: string, weeks: PlanRow[][]): PlanRow[] {
-  const strip = (r: PlanRow, week: number | null, order: number): PlanRow => {
-    const { ex: _ex, ...rest } = r
-    return { ...rest, workout, week, order }
-  }
-  if (weeks.length <= 1) return (weeks[0] ?? []).map((r) => strip(r, null, 0)).map((r, i, all) => ({ ...r, order: orderOf(all, i) }))
-  const grouped = weeks.map((w) => groupRows(w.map(({ ex: _ex, ...r }) => r)))
-  const shape = (g: RowGroup[]) => g.map((x) => norm(x.lift)).join('|')
-  const out: PlanRow[] = []
-  if (grouped.every((g) => shape(g) === shape(grouped[0]))) {
-    grouped[0].forEach((_, gi) => {
-      const variants = grouped.map((g) => g[gi].rows)
-      if (variants.every((v) => sameRows(v, variants[0]))) out.push(...variants[0].map((r) => strip(r, null, gi + 1)))
-      else variants.forEach((v, wi) => out.push(...v.map((r) => strip(r, wi + 1, gi + 1))))
-    })
-    return out
-  }
-  grouped.forEach((g, wi) => g.forEach((x, gi) => out.push(...x.rows.map((r) => strip(r, wi + 1, gi + 1)))))
-  return out
-}
-
-/** Order = exercise number (rows of one exercise share it). */
-function orderOf(rows: PlanRow[], i: number): number {
-  return groupRows(rows.slice(0, i + 1)).length
-}
-
-/**
- * Last time's weight for the next hand-entered set of this lift. Hand-entered sets are numbered
- * among themselves, so a 1x5 top set + 3x8 back-offs pre-fills back-offs 1-3 from last time's 1-3.
- */
-function lastManualWeight(last: LastWeights, lift: string, setsSoFar: PlannedSet[]): number | null {
+function lastWeight(last: LastWeights, lift: string, k: number): number | null {
   const prev = last[norm(lift)]
   if (!prev?.length) return null
-  const k = setsSoFar.filter((s) => s.targetWeight == null && s.pct == null).length
-  return prev[Math.min(k, prev.length - 1)]
+  const had = prev.find((w) => w.length > k && w[k] != null)
+  if (had) return had[k]
+  const latest = prev[0]
+  return latest[latest.length - 1] ?? null
 }

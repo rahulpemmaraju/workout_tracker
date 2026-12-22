@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react'
 import { useApp } from '../store'
-import type { Progression, Settings, Snapshot, Unit, Workout } from '../lib/types'
-import { findLift, waveLength } from '../lib/plan'
-import { applyWorkoutPatch, newWorkout, num, TABS, UNIT_DEFAULTS, type LiftPatch, type WorkoutPatch } from '../lib/sheetSchema'
-import { sundayOf, todayIso } from '../lib/calendar'
+import type { Lift, Settings, Snapshot, Unit, Workout } from '../lib/types'
+import { waveLength } from '../lib/plan'
+import { num, UNIT_DEFAULTS } from '../lib/sheetSchema'
+import { nextOccurrenceOf, sundayOf, todayIso } from '../lib/calendar'
+import { nextOp } from '../lib/cells'
 import type { QueueOp } from '../lib/offlineQueue'
 import { formatWeight } from '../lib/weights'
 import { sheetUrl } from '../lib/google/sheets'
@@ -12,36 +13,19 @@ import { Banner, Button } from '../components/Banner'
 
 interface LiftForm {
   lift: string
-  progression: Progression
+  about: string
   tm: string
-  inc: string
-  origProgression: Progression
   origTm: number | null
-  origInc: number
-  inSheet: boolean
 }
 
-function liftForms(snapshot: Snapshot): LiftForm[] {
-  const forms: LiftForm[] = snapshot.lifts.map((l) => ({
-    lift: l.lift,
-    progression: l.progression,
-    tm: l.trainingMax != null ? formatWeight(l.trainingMax) : '',
-    inc: formatWeight(l.increment),
-    origProgression: l.progression,
-    origTm: l.trainingMax,
-    origInc: l.increment,
-    inSheet: true,
-  }))
-  // Lifts that programs take a percentage of but that have no row in Lifts yet.
-  for (const r of snapshot.plan) {
-    if (r.pct == null) continue
-    const name = r.baseLift || r.lift
-    if (!findLift(snapshot.lifts, name) && !forms.some((f) => f.lift.toLowerCase() === name.toLowerCase())) {
-      forms.push({ lift: name, progression: 'cycle', tm: '', inc: '0', origProgression: 'cycle', origTm: null, origInc: 0, inSheet: false })
-    }
-  }
-  return forms
+function describeProgression(l: Lift): string {
+  if (l.progression === 'cycle') return `${l.template}${l.increment ? ` · +${formatWeight(l.increment)} a cycle` : ''}`
+  if (l.progression === 'reps') return `top set · +${formatWeight(l.increment)} when you hit its reps`
+  return 'stays the same'
 }
+
+const liftForms = (snapshot: Snapshot): LiftForm[] =>
+  snapshot.lifts.map((l) => ({ lift: l.lift, about: describeProgression(l), tm: l.trainingMax != null ? formatWeight(l.trainingMax) : '', origTm: l.trainingMax }))
 
 export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
   const { commit, refresh, syncing, spreadsheetId, signOut, queue } = useApp()
@@ -96,78 +80,37 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
       newSettings.barWeight !== s.barWeight ||
       newSettings.plates.join(',') !== s.plates.join(',')
 
-    const { ops: workoutOps, local: workoutLocal, problem } = workoutChanges(workouts)
+    const { ops: workoutOps, problem } = workoutChanges(workouts, snapshot)
     if (problem) {
       setMessage(problem)
       return
     }
 
-    const patches: LiftPatch[] = []
-    const history: { lift: string; old_tm: number | string; new_tm: number }[] = []
+    const maxOps: QueueOp[] = []
     for (const f of lifts) {
       const tm = num(f.tm)
-      const inc = num(f.inc) ?? 0
-      if (!f.inSheet && tm == null) continue
-      const p: LiftPatch = { lift: f.lift }
-      if (tm != null && tm !== f.origTm) {
-        p.trainingMax = tm
-        history.push({ lift: f.lift, old_tm: f.origTm ?? '', new_tm: tm })
-      }
-      if (inc !== f.origInc || !f.inSheet) p.increment = inc
-      if (f.progression !== f.origProgression || !f.inSheet) p.progression = f.progression
-      if (p.trainingMax !== undefined || p.increment !== undefined || p.progression !== undefined) patches.push(p)
+      if (tm != null && tm !== f.origTm) maxOps.push({ type: 'setMax', lift: f.lift, value: tm })
     }
 
-    if (!settingsChanged && patches.length === 0 && workoutOps.length === 0) {
+    if (!settingsChanged && maxOps.length === 0 && workoutOps.length === 0) {
       setMessage('Nothing changed.')
       return
     }
-    const date = new Date().toLocaleDateString('en-CA')
-    commit(
-      [
-        ...(settingsChanged
-          ? [{
-              type: 'settings' as const,
-              patch: {
-                unit: newSettings.unit,
-                round_to: newSettings.roundTo,
-                bar_weight: newSettings.barWeight,
-                plates: newSettings.plates.join(','),
-              },
-            }]
-          : []),
-        ...(patches.length ? [{ type: 'lifts' as const, patches }] : []),
-        ...(history.length
-          ? [{ type: 'append' as const, tab: TABS.tmHistory, objects: history.map((h) => ({ date, ...h, reason: 'manual' })) }]
-          : []),
-        ...workoutOps,
-      ],
-      (snap) => {
-        const updated = snap.lifts.map((l) => {
-          const p = patches.find((x) => x.lift.toLowerCase() === l.lift.toLowerCase())
-          return p
-            ? {
-                ...l,
-                trainingMax: p.trainingMax ?? l.trainingMax,
-                increment: p.increment ?? l.increment,
-                progression: p.progression ?? l.progression,
-              }
-            : l
-        })
-        for (const p of patches) {
-          if (!findLift(updated, p.lift)) {
-            updated.push({
-              lift: p.lift,
-              progression: p.progression ?? 'cycle',
-              trainingMax: p.trainingMax ?? null,
-              increment: p.increment ?? 0,
-              notes: '',
-            })
-          }
-        }
-        return workoutLocal({ ...snap, settings: newSettings, lifts: updated })
-      },
-    )
+    commit([
+      ...(settingsChanged
+        ? [{
+            type: 'settings' as const,
+            patch: {
+              unit: newSettings.unit,
+              round_to: newSettings.roundTo,
+              bar_weight: newSettings.barWeight,
+              plates: newSettings.plates.join(','),
+            },
+          }]
+        : []),
+      ...maxOps,
+      ...workoutOps,
+    ])
     setMessage('Saved.')
   }
 
@@ -184,27 +127,24 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
       <section className="card p-4">
         <h2 className="mb-1 text-lg font-bold">Lifts</h2>
         <p className="mb-3 text-xs text-faint">
-          <b>Cycle</b>: TM-based percentages, + added when a workout finishes its wave (5/3/1). <b>Reps</b>: the weight is
-          your top set (100% in a workout), + added each time you hit all its reps.
+          Lifts with a <b>Max</b> in the sheet. Its <b>Progression</b> column decides what happens to it: a wave from the
+          Progressions tab (5/3/1: +increment after the wave), or <b>+5</b> (top set: +5 each time you hit all its reps).
         </p>
-        <div className="grid grid-cols-[1fr_6rem_5rem] items-center gap-2 text-sm">
+        <div className="grid grid-cols-[1fr_6rem] items-center gap-2 text-sm">
           <span className="text-xs font-medium text-muted">Lift</span>
-          <span className="text-xs font-medium text-muted">Weight ({unit})</span>
-          <span className="text-xs font-medium text-muted">+ increment</span>
+          <span className="text-xs font-medium text-muted">Max ({unit})</span>
           {lifts.map((f, i) => (
             <LiftRow key={f.lift} f={f} input={input} onChange={(p) => setLifts(lifts.map((x, j) => (j === i ? { ...x, ...p } : x)))} />
           ))}
         </div>
-        <p className="mt-3 text-xs text-faint">
-          To add a lift, give it a row in the Lifts tab, or use it with a % in a workout and it will show up here.
-        </p>
+        {lifts.length === 0 && <p className="text-sm text-muted">No lifts have a Max yet.</p>}
       </section>
 
       <section className="card p-4" aria-label="workouts">
         <h2 className="mb-1 text-lg font-bold">Workouts</h2>
         <p className="mb-3 text-xs text-faint">
-          Each workout repeats on its days. Its exercises are edited from Today (✎ Edit) or in the Exercises tab; a
-          workout with week numbers there has a wave that moves on each time you do it.
+          Each workout is a tab in the sheet and repeats on its days. Its exercises are edited from Today (✎ Edit) or
+          in its tab. A workout with a wave (e.g. 5/3/1) moves on to the next week each time you do it.
         </p>
         <div className="space-y-3">
           {workouts.map((f, i) =>
@@ -215,7 +155,7 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
                 length={waveLength(snapshot.plan, f.orig?.name ?? f.name)}
                 onChange={(p) => setWorkouts(workouts.map((x, j) => (j === i ? { ...x, ...p } : x)))}
                 onRemove={() => {
-                  if (f.orig && !confirm(`Delete ${f.orig.name} and its exercises? (Logged sessions stay in the Log.)`)) return
+                  if (f.orig && !confirm(`Delete the ${f.orig.name} tab, with its exercises AND its logged sessions? To keep its history, turn it off instead.`)) return
                   setWorkouts(f.orig ? workouts.map((x, j) => (j === i ? { ...x, removed: true } : x)) : workouts.filter((_, j) => j !== i))
                 }}
               />
@@ -234,7 +174,7 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
             variant="secondary"
             disabled={!newName.trim()}
             onClick={() => {
-              setWorkouts([...workouts, { ...formOf(newWorkout(newName.trim(), { days: [] })), orig: null }])
+              setWorkouts([...workouts, { ...formOf(blankWorkout(newName.trim())), orig: null }])
               setNewName('')
             }}
           >
@@ -281,8 +221,8 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
       <section className="card p-4 text-sm">
         <h2 className="mb-3 text-lg font-bold">Sheet</h2>
         <p className="mb-3 text-muted">
-          Workouts and their schedules are in the <b>Workouts</b> tab; what you do in each is in <b>Exercises</b> (workout,
-          week, order, lift, sets, reps, pct, amrap, weight, base_lift, notes; a blank week means every week). After
+          Each workout is a tab: its days on top, then one row per exercise (Sets × Reps, Progression, Max, Notes) and one
+          column per session. Write sets like <b>225x5, 205x8x3</b>. Waves are in the <b>Progressions</b> tab. After
           editing the sheet, reload here.
         </p>
         <div className="flex flex-wrap gap-2">
@@ -345,21 +285,11 @@ export function SettingsScreen({ snapshot }: { snapshot: Snapshot }) {
 function LiftRow({ f, input, onChange }: { f: LiftForm; input: string; onChange: (p: Partial<LiftForm>) => void }) {
   return (
     <>
-      <span className={`font-semibold ${f.inSheet ? '' : 'text-warn'}`}>
+      <span className="font-semibold">
         {f.lift}
-        {!f.inSheet && <span className="block text-xs font-medium text-warn">missing TM</span>}
-        <select
-          aria-label={`${f.lift} progression`}
-          className="field mt-1 block rounded-lg px-1.5 py-0.5 text-xs font-medium text-muted"
-          value={f.progression}
-          onChange={(e) => onChange({ progression: e.target.value as Progression })}
-        >
-          <option value="cycle">cycle (TM %)</option>
-          <option value="reps">reps (top set)</option>
-        </select>
+        <span className="block text-xs font-medium text-muted">{f.about}</span>
       </span>
-      <input className={input} inputMode="decimal" value={f.tm} onChange={(e) => onChange({ tm: e.target.value })} />
-      <input className={input} inputMode="decimal" value={f.inc} onChange={(e) => onChange({ inc: e.target.value })} />
+      <input className={input} inputMode="decimal" aria-label={`${f.lift} max`} value={f.tm} onChange={(e) => onChange({ tm: e.target.value })} />
     </>
   )
 }
@@ -389,56 +319,38 @@ const formOf = (w: Workout): WorkoutFormState => ({
 })
 const workoutForms = (s: Snapshot) => s.workouts.map(formOf)
 
-/** Queue ops + local effect for the Workouts section's changes. */
-function workoutChanges(forms: WorkoutFormState[]): {
-  ops: QueueOp[]
-  local: (s: Snapshot) => Snapshot
-  problem?: string
-} {
+const blankWorkout = (name: string): Workout => ({ name, days: [], every: 1, start: '', active: true, cycle: 1, week: 1, notes: '' })
+
+/** Sheet changes for the Workouts section. */
+function workoutChanges(forms: WorkoutFormState[], snapshot: Snapshot): { ops: QueueOp[]; problem?: string } {
   const names = forms.filter((f) => !f.removed).map((f) => f.name.trim().toLowerCase())
-  if (names.some((n) => !n)) return { ops: [], local: (s) => s, problem: 'Every workout needs a name.' }
-  if (new Set(names).size !== names.length) return { ops: [], local: (s) => s, problem: 'Two workouts have the same name.' }
-  const patches: WorkoutPatch[] = []
-  const removed: string[] = []
+  if (names.some((n) => !n)) return { ops: [], problem: 'Every workout needs a name.' }
+  if (new Set(names).size !== names.length) return { ops: [], problem: 'Two workouts have the same name.' }
+  const ops: QueueOp[] = []
   for (const f of forms) {
     const o = f.orig
     if (f.removed) {
-      if (o) removed.push(o.name)
+      if (o) ops.push({ type: 'deleteWorkout', name: o.name })
       continue
     }
     const name = f.name.trim()
-    const p: WorkoutPatch = { name: o?.name ?? name }
-    if (o && name !== o.name) p.rename = name
-    if (!o || f.days.join() !== o.days.join()) p.days = [...f.days].sort()
-    if (!o || f.every !== o.every) {
-      p.every = f.every
-      // "Every 2 weeks" counts from a start week: this one, unless it has one.
-      if (f.every > 1 && !o?.start) p.start = sundayOf(todayIso())
+    const start = f.every > 1 && !o?.start ? sundayOf(todayIso()) : undefined // "every 2 weeks" counts from this week
+    if (!o) {
+      ops.push({ type: 'addWorkout', name, days: [...f.days].sort(), every: f.every, ...(start ? { start } : {}), active: f.active })
+      continue
     }
-    if (!o || f.active !== o.active) p.active = f.active
-    if (o && f.week !== o.week) p.week = f.week
-    if (Object.keys(p).length > 1) patches.push(p)
-  }
-  const ops: QueueOp[] = [
-    ...(patches.length ? [{ type: 'workouts' as const, patches }] : []),
-    ...removed.map((name) => ({ type: 'deleteWorkout' as const, name })),
-  ]
-  const local = (s: Snapshot): Snapshot => {
-    let workouts = s.workouts.filter((w) => !removed.includes(w.name))
-    let plan = s.plan.filter((r) => !removed.includes(r.workout))
-    let pins = s.pins
-    for (const p of patches) {
-      const i = workouts.findIndex((w) => w.name === p.name)
-      if (i >= 0) workouts = workouts.map((w, j) => (j === i ? applyWorkoutPatch(w, p) : w))
-      else workouts = [...workouts, applyWorkoutPatch(newWorkout(p.name), p)]
-      if (p.rename) {
-        plan = plan.map((r) => (r.workout === p.name ? { ...r, workout: p.rename! } : r))
-        pins = pins.map((x) => (x.workout === p.name ? { ...x, workout: p.rename! } : x))
-      }
+    if (name !== o.name) ops.push({ type: 'renameWorkout', from: o.name, to: name })
+    const sched: Extract<QueueOp, { type: 'schedule' }> = { type: 'schedule', workout: name }
+    if (f.days.join() !== o.days.join()) sched.days = [...f.days].sort()
+    if (f.every !== o.every) {
+      sched.every = f.every
+      if (start) sched.start = start
     }
-    return { ...s, workouts, plan, pins }
+    if (f.active !== o.active) sched.active = f.active
+    if (Object.keys(sched).length > 2) ops.push(sched)
+    if (f.week !== o.week) ops.push({ ...nextOp(snapshot, o.name, f.week, { date: o.nextDate ?? nextOccurrenceOf(snapshot, o.name)?.occ.date ?? null }), workout: name } as QueueOp)
   }
-  return { ops, local }
+  return { ops }
 }
 
 function WorkoutForm({

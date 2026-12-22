@@ -55,9 +55,9 @@ export function App() {
         </Banner>
       )}
 
-      {snapshot.migrated && (
-        <Banner tone="info" action={<Button variant="ghost" onClick={() => app.commit([], (s) => ({ ...s, migrated: undefined }))}>OK</Button>}>
-          {snapshot.migrated}
+      {app.migrated && (
+        <Banner tone="info" action={<Button variant="ghost" onClick={app.dismissMigrated}>OK</Button>}>
+          {app.migrated}
         </Banner>
       )}
 

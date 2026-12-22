@@ -1,28 +1,33 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { Snapshot } from './lib/types'
-import { DEFAULT_SETTINGS, LEGACY_PROGRAMS, parseSnapshot, TABS } from './lib/sheetSchema'
-import { migrateLegacy } from './lib/migrate'
-import { seedTabs } from './lib/seed'
+import type { Book } from './lib/layout'
+import { parseBook } from './lib/book'
+import { applyOps } from './lib/edits'
+import { needsMigration, planMigration } from './lib/migrate'
+import { todayIso } from './lib/calendar'
+import { seedBook } from './lib/seed'
 import {
   AuthRequiredError, getToken, hasValidToken, invalidateToken, loadGis, signIn as gisSignIn, signOut as gisSignOut,
 } from './lib/google/auth'
-import { configureSheets, createSpreadsheet, ensureTabs, findSpreadsheet, NetworkError, readTabs, writeTab } from './lib/google/sheets'
+import { configureSheets, createSpreadsheet, execute, findSpreadsheet, NetworkError, readBook } from './lib/google/sheets'
 import { enqueue, flush, queueStore, type QueueOp } from './lib/offlineQueue'
 
 configureSheets({ getToken, onUnauthorized: invalidateToken })
 
 const SHEET_KEY = 'wt.sheetId'
-/** Add tabs that newer versions of the app use (e.g. Calendar) once per app start. */
-let tabsEnsured = false
-const SNAP_KEY = 'wt.snapshot'
+/** The sheet as last read (plus changes not sent yet), so the app opens instantly and offline. */
+const BOOK_KEY = 'wt.book'
 
 type Phase = 'signedOut' | 'connecting' | 'setup' | 'ready'
 
 interface AppState {
   phase: Phase
   spreadsheetId: string | null
+  book: Book | null
   snapshot: Snapshot | null
   error: string | null
+  /** Set once after the sheet was converted to the new layout. */
+  migrated: string | null
   /** True while a reload from the sheet is in progress. */
   syncing: boolean
   /** True when the Google token has expired and a tap is needed to reconnect. */
@@ -35,27 +40,28 @@ interface AppApi extends AppState {
   signIn(): void
   createSheet(): Promise<void>
   refresh(): Promise<void>
-  /** Queue writes to the sheet and apply their effect to the local snapshot right away. */
-  commit(ops: QueueOp[], local: (s: Snapshot) => Snapshot): void
+  /** Queue changes to the sheet, apply them to the local copy right away, and return the result. */
+  commit(ops: QueueOp[]): Snapshot | null
   signOut(): void
   dismissError(): void
+  dismissMigrated(): void
 }
 
 const Ctx = createContext<AppApi | null>(null)
 
-function loadCachedSnapshot(): Snapshot | null {
+function loadCachedBook(): Book | null {
   try {
-    const s = JSON.parse(localStorage.getItem(SNAP_KEY) ?? 'null') as Snapshot | null
-    // Caches from before named workouts can't be used; the sheet is re-read.
-    if (!s || !Array.isArray(s.workouts) || !Array.isArray(s.plan)) return null
-    return {
-      ...s,
-      settings: { ...DEFAULT_SETTINGS, ...s.settings },
-      lifts: s.lifts.map((l) => ({ ...l, progression: l.progression ?? 'cycle', increment: l.increment ?? 0 })),
-      lastWeights: s.lastWeights ?? {},
-      sessions: s.sessions ?? [],
-      pins: s.pins ?? [],
-    }
+    const b = JSON.parse(localStorage.getItem(BOOK_KEY) ?? 'null') as Book | null
+    return b && Array.isArray(b.tabs) ? b : null
+  } catch {
+    return null
+  }
+}
+
+function parseSafe(book: Book | null): Snapshot | null {
+  if (!book) return null
+  try {
+    return parseBook(book)
   } catch {
     return null
   }
@@ -65,17 +71,23 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AppState>(() => {
+    localStorage.removeItem('wt.snapshot') // the previous version's cache
     const spreadsheetId = localStorage.getItem(SHEET_KEY)
-    const snapshot = loadCachedSnapshot()
+    const book = loadCachedBook()
+    const snapshot = parseSafe(book)
     return {
       phase: spreadsheetId && snapshot ? 'ready' : 'signedOut',
       spreadsheetId,
+      book: snapshot ? book : null,
       snapshot,
       error: null,
+      migrated: null,
       syncing: false,
       needsAuth: false,
     }
   })
+  // The latest book, for commit() to build on synchronously.
+  const bookRef = useRef<Book | null>(state.book)
   const queue = useSyncExternalStore(queueStore.subscribe, queueStore.get)
   const patch = useCallback((p: Partial<AppState>) => setState((s) => ({ ...s, ...p })), [])
 
@@ -88,9 +100,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [patch],
   )
 
-  const setSnapshot = useCallback((snapshot: Snapshot) => {
-    localStorage.setItem(SNAP_KEY, JSON.stringify(snapshot))
-    setState((s) => ({ ...s, snapshot }))
+  const setBook = useCallback((book: Book) => {
+    const snapshot = parseBook(book)
+    bookRef.current = book
+    localStorage.setItem(BOOK_KEY, JSON.stringify(book))
+    setState((s) => ({ ...s, book, snapshot }))
+    return snapshot
   }, [])
 
   /** Flush pending writes, then re-read the sheet (only if nothing is still pending). */
@@ -102,20 +117,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const q = queueStore.get()
         if (q.lastError) throw q.lastError
         if (q.pending > 0) return // keep local state, it includes the unsent writes
-        if (!tabsEnsured) {
-          await ensureTabs(id)
-          tabsEnsured = true
+        let book = await readBook(id)
+        // A sheet in the previous format (Workouts/Exercises/Log tabs): convert it once.
+        if (needsMigration(book)) {
+          const m = planMigration(await readBook(id, 'FORMULA'), todayIso())
+          await execute(id, m.draft.steps)
+          book = await readBook(id)
+          patch({ migrated: m.summary })
         }
-        let tabs = await readTabs(id, [...Object.values(TABS), LEGACY_PROGRAMS])
-        // A sheet from before named workouts: convert its Programs tab once.
-        const m = migrateLegacy(tabs)
-        if (m) {
-          await ensureTabs(id)
-          await writeTab(id, TABS.workouts, m.Workouts)
-          await writeTab(id, TABS.exercises, m.Exercises)
-          tabs = { ...tabs, Workouts: m.Workouts, Exercises: m.Exercises }
-        }
-        setSnapshot({ ...parseSnapshot(tabs), ...(m ? { migrated: m.summary } : {}) })
+        setBook(book)
         patch({ phase: 'ready', needsAuth: false })
       } catch (e) {
         handleError(e)
@@ -123,7 +133,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         patch({ syncing: false })
       }
     },
-    [patch, setSnapshot, handleError],
+    [patch, setBook, handleError],
   )
 
   const connect = useCallback(async () => {
@@ -144,7 +154,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       localStorage.setItem(SHEET_KEY, id)
       patch({ spreadsheetId: id })
-      await ensureTabs(id).catch(() => undefined)
     }
     await syncWith(id)
     setState((s) => (s.snapshot ? s : { ...s, phase: 'signedOut' }))
@@ -164,7 +173,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const createSheet = useCallback(async () => {
     patch({ phase: 'connecting', error: null })
     try {
-      const id = await createSpreadsheet(seedTabs())
+      const id = await createSpreadsheet(seedBook())
       localStorage.setItem(SHEET_KEY, id)
       patch({ spreadsheetId: id })
       await syncWith(id)
@@ -184,33 +193,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [state.spreadsheetId, syncWith, patch])
 
   const commit = useCallback(
-    (ops: QueueOp[], local: (s: Snapshot) => Snapshot) => {
-      if (ops.length) enqueue(...ops)
-      setState((s) => {
-        if (!s.snapshot) return s
-        const snapshot = local(s.snapshot)
-        localStorage.setItem(SNAP_KEY, JSON.stringify(snapshot))
-        return { ...s, snapshot }
-      })
+    (ops: QueueOp[]): Snapshot | null => {
+      if (ops.length === 0 || !bookRef.current) return state.snapshot
+      enqueue(...ops)
+      const snapshot = setBook(applyOps(bookRef.current, ops))
       const id = state.spreadsheetId
-      if (!id) return
+      if (!id) return snapshot
       if (!hasValidToken()) {
         patch({ needsAuth: true })
-        return
+        return snapshot
       }
       flush(id).then(() => {
         const e = queueStore.get().lastError
         if (e) handleError(e)
       })
+      return snapshot
     },
-    [state.spreadsheetId, patch, handleError],
+    [state.spreadsheetId, state.snapshot, patch, handleError, setBook],
   )
 
   const signOut = useCallback(() => {
     gisSignOut()
     localStorage.removeItem(SHEET_KEY)
-    localStorage.removeItem(SNAP_KEY)
-    setState({ phase: 'signedOut', spreadsheetId: null, snapshot: null, error: null, syncing: false, needsAuth: false })
+    localStorage.removeItem(BOOK_KEY)
+    bookRef.current = null
+    setState({ phase: 'signedOut', spreadsheetId: null, book: null, snapshot: null, error: null, migrated: null, syncing: false, needsAuth: false })
   }, [])
 
   // Load GIS early so sign-in can open synchronously from a click. Sync on start if we can.
@@ -255,6 +262,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       commit,
       signOut,
       dismissError: () => patch({ error: null }),
+      dismissMigrated: () => patch({ migrated: null }),
     }),
     [state, queue, signIn, createSheet, refresh, commit, signOut, patch],
   )
