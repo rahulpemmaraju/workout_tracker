@@ -175,12 +175,26 @@ export function buildCalendar(s: Snapshot, today: string, from: string, until: s
   const occs = occurrences(s, lo, hi, today)
   const done = doneOccurrences(occs, s.sessions.filter((x) => x.date >= lo && x.date <= hi))
 
+  // A workout can only be missed once it has started: from its Start date if it has one (its dates begin
+  // there anyway), otherwise from its first logged session. Without either, nothing before today counts.
+  const firstSession = new Map<string, string>()
+  for (const x of s.sessions) {
+    const k = norm(x.workout)
+    if (!firstSession.has(k) || x.date < firstSession.get(k)!) firstSession.set(k, x.date)
+  }
+  const started = (o: Occurrence) => {
+    const w = s.workouts.find((x) => norm(x.name) === norm(o.workout))
+    if (w?.start) return true
+    const first = firstSession.get(norm(o.workout))
+    return first != null && o.date >= first
+  }
+
   // Number upcoming occurrences through each workout's wave.
   const next = new Map(s.workouts.map((w) => [norm(w.name), refOf(w)]))
   for (const o of occs) {
     if (done.has(o)) continue
     if (o.date < today) {
-      add(o.date, { kind: 'missed', occ: o })
+      if (started(o)) add(o.date, { kind: 'missed', occ: o })
       continue
     }
     const k = norm(o.workout)

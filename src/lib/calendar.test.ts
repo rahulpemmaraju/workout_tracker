@@ -64,10 +64,23 @@ describe('buildCalendar', () => {
   })
 
   it('a session ticks off the nearest occurrence, even a day late; missed ones stay missed', () => {
-    const s: Snapshot = { ...base, sessions: [session('2026-12-22', 'Squat day')] }
+    const s: Snapshot = { ...base, sessions: [session('2026-12-22', 'Squat day'), session('2026-12-16', 'Upper')] }
     // Seen from Thursday: Monday's squat day was done Tuesday, Wednesday's Upper was missed.
     expect(describeEntries(buildCalendar(s, '2026-12-24', MON, '2026-12-25'))).toEqual([
       '12-22 done Squat day', '12-23 missed Upper', '12-25 Pull w1c1',
+    ])
+  })
+
+  it('nothing is missed before a workout started (its first session, or its Start date)', () => {
+    const s: Snapshot = {
+      ...base,
+      workouts: base.workouts.map((w) => (w.name === 'Pull' ? { ...w, start: '2026-12-04' } : w)),
+      sessions: [session('2026-12-14', 'Squat day')],
+    }
+    // Squat day: missed only from its first session on. Upper: never done, no Start: never missed.
+    // Pull: missed from its Start date.
+    expect(describeEntries(buildCalendar(s, MON, '2026-11-30', '2026-12-20'))).toEqual([
+      '12-04 missed Pull', '12-11 missed Pull', '12-14 done Squat day', '12-18 missed Pull',
     ])
   })
 
